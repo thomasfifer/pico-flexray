@@ -1,0 +1,17 @@
+[Unit]
+Description=Harness box FlexRay USB logger (jumper GPIO21/pin 40 to GND/pin 39 + box plugged in)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /opt/flexray-logger/flexray_logger_daemon.py
+Environment=FRLOG_DIR=/home/pi/frlog
+Environment=FRLOG_GPIO=21
+Restart=always
+RestartSec=3
+# Stop cleanly so the current file gets its final flush/fsync
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
