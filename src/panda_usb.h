@@ -45,6 +45,18 @@
 #define PANDA_SET_CAN_FD_DATA_BITRATE   0xf9
 #define PANDA_SET_CAN_FD_NON_ISO_MODE   0xfc
 
+// FlexRay injection control
+#define PANDA_FLEXRAY_INJECT_OVERRIDE       0x90  // data: [u16 id][u8 base][u16 len][len bytes] -- adjacency mechanism (injector_submit_override)
+#define PANDA_FLEXRAY_INJECTOR_ENABLE       0x91  // wValue = enabled (0/1), no data stage
+#define PANDA_FLEXRAY_CHANNEL_CONFIGURE     0x92  // data: [u8 version][u8 field_len][field_len bytes], see CONFIG_CHANNEL_VERSION_MAJOR/MINOR
+#define PANDA_FLEXRAY_CHANNEL_SUBMIT        0x93  // data: [u16 target_id][u16 len][len bytes] -- manual/debug path; the primary path is a real CAN send on EP3
+#define PANDA_FLEXRAY_CHANNEL_UNCONFIGURE   0x94  // wValue = target_id, no data stage
+// Bench path into the same command handler the comma uses over CAN-FD
+#define PANDA_FLEXRAY_BOX_CMD               0x95
+#define PANDA_FLEXRAY_BOX_CMD_REPLY         0x96
+
+#define FLEXRAY_CTRL_DATA_MAX (4 + MAX_FRAME_PAYLOAD_BYTES) // [u16 target_id][u16 len] + full FlexRay payload
+
 // Hardware types
 #define HW_TYPE_UNKNOWN             0
 #define HW_TYPE_WHITE_PANDA         1

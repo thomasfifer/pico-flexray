@@ -14,9 +14,6 @@ extern uint dma_data_from_fr2_chan;
 extern volatile uint8_t fr1_ring_buffer[];
 extern volatile uint8_t fr2_ring_buffer[];
 
-// Ring-ready buffers for FR3/FR4 stream (defined in flexray_bss_streamer.c)
-extern volatile uint8_t fr3_ring_buffer[];
-extern volatile uint8_t fr4_ring_buffer[];
 
 // Ring sizes for FR1/FR2
 #define FR1_RING_SIZE_BYTES   (1u << 12)
@@ -24,11 +21,6 @@ extern volatile uint8_t fr4_ring_buffer[];
 #define FR1_RING_MASK         (FR1_RING_SIZE_BYTES - 1)
 #define FR2_RING_MASK         (FR2_RING_SIZE_BYTES - 1)
 
-// Ring sizes for FR3/FR4
-#define FR3_RING_SIZE_BYTES   (1u << 12)
-#define FR4_RING_SIZE_BYTES   (1u << 12)
-#define FR3_RING_MASK         (FR3_RING_SIZE_BYTES - 1)
-#define FR4_RING_MASK         (FR4_RING_SIZE_BYTES - 1)
 
 // Address table for automatic buffer switching
 extern volatile void *buffer_addresses[2];
@@ -41,17 +33,11 @@ void setup_stream(PIO pio,
                   uint rx_pin_from_fr1, uint tx_en_pin_to_fr2,
                   uint rx_pin_from_fr2, uint tx_en_pin_to_fr1);
 
-// Setup secondary stream (FR3/FR4) for source identification
-void setup_stream_fr34(PIO pio,
-                       uint rx_pin_from_fr3, uint tx_en_pin_to_fr4,
-                       uint rx_pin_from_fr4, uint tx_en_pin_to_fr3);
 
-// Look up which channel (FR3 or FR4) a frame ID belongs to, based on
-// bitmaps populated by the FR3/FR4 ISR. Returns FROM_FR3, FROM_FR4, or FROM_UNKNOWN.
-uint8_t lookup_frame_source(uint16_t frame_id);
-
-// Clear FR3/FR4 source counters (hard reset).
-void clear_frame_source_bitmaps(void);
+// Read-only accessors for FR1's raw live ring buffer
+uint32_t streamer_fr1_prev_write_idx(void);
+uint32_t streamer_fr1_current_write_idx(void);
+void streamer_fr1_read_bytes(uint32_t start, uint8_t *out, uint32_t n);
 
 // --- Cross-core notification ring (single producer on core1 ISR, single consumer on core0) ---
 // Encoded format: [31]=is_fr2, [30]=bus(0=FR12,1=FR34), [29:12]=seq(18 bits), [11:0]=ring index

@@ -34,14 +34,25 @@ extern "C" {
 #define CFG_TUD_VENDOR            1
 #define CFG_TUD_VENDOR_RX_BUFSIZE 4096
 #define CFG_TUD_VENDOR_TX_BUFSIZE 8192
+#define CFG_TUD_VENDOR_EPSIZE     2048
 
 // Enable debug for troubleshooting (only if not already defined)
 #ifndef CFG_TUSB_DEBUG
 #define CFG_TUSB_DEBUG            0
 #endif
 
+#ifndef CONSOLE_OVER_USB
+#define CONSOLE_OVER_USB          0
+#endif
+
+// CDC console interface
+#define CFG_TUD_CDC               CONSOLE_OVER_USB
+#if CONSOLE_OVER_USB
+#define CFG_TUD_CDC_RX_BUFSIZE    256
+#define CFG_TUD_CDC_TX_BUFSIZE    256
+#endif
+
 // Disable other classes
-#define CFG_TUD_CDC               0
 #define CFG_TUD_MSC               0
 #define CFG_TUD_HID               0
 #define CFG_TUD_MIDI              0

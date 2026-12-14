@@ -8,16 +8,29 @@
 
 #define PICO_FLEXRAY_DONGLE_ID_PREFIX "picoflex"
 
+#if CONSOLE_OVER_USB
+#define TUSB_DESC_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN + TUD_CDC_DESC_LEN)
+#else
 #define TUSB_DESC_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_VENDOR_DESC_LEN)
+#endif
 
 enum {
     ITF_NUM_VENDOR,
+#if CONSOLE_OVER_USB
+    ITF_NUM_CDC,       // CDC control interface; CDC data interface is ITF_NUM_CDC+1
+    ITF_NUM_CDC_DATA,
+#endif
     ITF_NUM_TOTAL
 };
 
 enum {
     EPNUM_VENDOR_OUT = 0x03,  // Bulk OUT endpoint for CAN data from host to device
-    EPNUM_VENDOR_IN = 0x81    // Bulk IN endpoint for CAN data from device to host
+    EPNUM_VENDOR_IN = 0x81,   // Bulk IN endpoint for CAN data from device to host
+#if CONSOLE_OVER_USB
+    EPNUM_CDC_NOTIF = 0x82,   // Interrupt IN, CDC line-state notifications (unused but required)
+    EPNUM_CDC_OUT = 0x02,     // Bulk OUT, console stdin (unused, stdout-only console)
+    EPNUM_CDC_IN = 0x83,      // Bulk IN, console stdout
+#endif
 };
 
 //--------------------------------------------------------------------+
@@ -48,7 +61,12 @@ uint8_t const desc_cfg[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, TUSB_DESC_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
 
     // Interface number, string index, EP Out & In address, EP size
-    TUD_VENDOR_DESCRIPTOR(ITF_NUM_VENDOR, 4, EPNUM_VENDOR_OUT, EPNUM_VENDOR_IN, 64)
+    TUD_VENDOR_DESCRIPTOR(ITF_NUM_VENDOR, 4, EPNUM_VENDOR_OUT, EPNUM_VENDOR_IN, 64),
+
+#if CONSOLE_OVER_USB
+    // Interface number, string index, EP notification address and size, EP data address (out, in) and size
+    TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 5, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, 64)
+#endif
 };
 
 //--------------------------------------------------------------------+
@@ -60,6 +78,9 @@ enum {
     STRID_PRODUCT,
     STRID_SERIAL,
     STRID_INTERFACE,
+#if CONSOLE_OVER_USB
+    STRID_CDC_INTERFACE,
+#endif
 };
 
 char const* string_desc_arr[] = {
@@ -67,7 +88,10 @@ char const* string_desc_arr[] = {
     "comma.ai",              // 1: Manufacturer
     "panda",                 // 2: Product
     NULL,                    // 3: Serial, will be filled from board ID
-    "Panda Interface"        // 4: Interface
+    "Panda Interface",       // 4: Interface
+#if CONSOLE_OVER_USB
+    "Console Log",           // 5: CDC Interface
+#endif
 };
 
 static uint16_t _desc_str[32];

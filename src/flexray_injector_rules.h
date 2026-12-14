@@ -5,8 +5,6 @@
 
 #define INJECT_DIRECTION_TO_FR1 0
 #define INJECT_DIRECTION_TO_FR2 1
-#define INJECT_DIRECTION_TO_FR3 2
-#define INJECT_DIRECTION_TO_FR4 3
 typedef struct {
 	uint16_t trigger_id;    // when this id arrives...
 	uint16_t target_id;  // ...inject using cached template of this id (if available)

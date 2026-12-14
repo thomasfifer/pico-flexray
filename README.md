@@ -1,100 +1,58 @@
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/dynm/pico-flexray)
-
 ### pico-flexray — Low Cost FlexRay MITM Module
 <img src="./imgs/pico-flexray.png" alt="pico-flexray module" width="600"/>
-<img src="./imgs/pico-flexray-bmw-g30.webp" alt="pico-flexray BMW G30 example" width="600"/>
-<img src="./imgs/openpilot-lateral-bmw-g30.webp" alt="OpenPilot BMW G30 example" width="600"/>
 
-A Raspberry Pi Pico-based FlexRay man-in-the-middle (MITM) bridge that forwards frames between ECU and vehicle transceivers, with a Panda-compatible USB interface.
+A Raspberry Pi RP2350-based FlexRay man-in-the-middle (MITM) bridge that forwards frames between ECU and vehicle transceivers.
 
 - Core features:
-  - Continuous, bidirectional FlexRay frame forwarding (vehicle ↔ ECU)
-  - USB interface is Panda-compatible
-  - Man-in-the-middle bridge mode for FlexRay capture, forwarding, and injection workflows
+  - Continuous, bidirectional FlexRay frame forwarding (vehicle ↔ ECU), with a hardware fail-safe bypass relay
+  - CAN-FD link to the comma (panda bus 1): heartbeat with firmware version, control commands, forwarding of all FlexRay traffic for logging, mirrored-ID injection payloads, and over-the-air (CAN-FD) firmware updates with automatic rollback -- see [`docs/canfd_protocol.md`](docs/canfd_protocol.md)
+  - Generic, runtime-configured signal injection (no firmware rebuild needed per vehicle/signal) alongside the original compiled-in adjacency-trigger mechanism -- see "Generic signal injection" below
+  - USB interface is Panda-compatible, with an optional CDC console on the same port (bench use)
 
-### Hardware connections
-1. For read-only FlexRay frame capture, connect a single transceiver to the vehicle’s bus, attach its BP/BM lines to the FlexRay lines in your vehicle.
-2. To differentiate frames from the ECU and the vehicle, use a man-in-the-middle (MITM) setup: split the original FlexRay cable and connect each half to its own transceiver with separate BP/BM pairs—one transceiver for the ECU side, one for the vehicle side.
+### Target hardware: Polestar harness box
 
-FR1/FR2 are the primary MITM pair. FR3/FR4 are an optional second pair; leaving FR3/FR4 unconnected does not affect normal FR1/FR2 operation.
+This branch targets the [Volvo/Polestar passthrough harness box](https://github.com/jericho-adler/volvo-polestar-passthrough-harness-box/tree/flexray-integration) (`flexray-integration` branch): a Seeed XIAO RP2350, two NXP TJA1082 FlexRay transceivers, a TI TCAN4550 CAN-FD controller to the comma, and a K2/K3 relay pair that bridges the FlexRay halves when de-energized. The original Pico 2 dev-board pinout (FR3/FR4, relay on GPIO 17/18, LED on GPIO 20) lives on the older branches.
 
-Refer to your board’s pinout for physical pad/header locations. Signals below use Pico GPIO numbers as configured in `src/main.c`.
+| GPIO | Signal | Notes |
+|---:|---|---|
+| 26 / 27 / 28 | `FR1` RXD / TXEN / TXD | U5, ECU (VCU module) side, J3 |
+| 6 / 5 / 3 | `FR2` RXD / TXEN / TXD | U6, vehicle harness side, J4 |
+| 17 / 16 | `FR1_ERRN` / `FR2_ERRN` | transceiver error inputs (fault -> bypass) |
+| 2 / 4 | `BGE` / `STBN` | shared by both transceivers |
+| 7 | `FR_RLY_GATE` | K2+K3: low = bypass (bus bridged), high = MITM |
+| 10 / 11 / 12 / 9 | SPI1 SCK / MOSI / MISO / CS | TCAN4550 |
+| 20 / 21 | `TCAN_RST` / `TCAN_nINT` | |
+| 0 / 1 | UART0 TX / RX | console (unconnected pads) |
+| 25 | XIAO user LED | 1 Hz blink = MITM, 4 Hz = bypass waiting for the comma, solid = booting |
 
-| GPIO | Signal | Direction | Side | Notes |
-|---:|---|---|---|---|
-| 2 | `BGE` | Output | Both | BGE to FlexRay transceivers (set High to enable)
-| 3 | `STBN` | Output | Both | STBN to transceivers (set High to exit standby)
-| 28 | `TXD_FR_1` | Output | FR1 | TXD to FR1 transceiver
-| 27 | `TXEN_FR_1` | Output | FR1 | TX_EN for FR1 transceiver
-| 26 | `RXD_FR_1` | Input | FR1 | RXD from FR1 transceiver
-| 4 | `TXD_FR_2` | Output | FR2 | TXD to FR2 transceiver
-| 5 | `TXEN_FR_2` | Output | FR2 | TX_EN for FR2 transceiver
-| 6 | `RXD_FR_2` | Input | FR2 | RXD from FR2 transceiver
-| 10 | `TXD_FR_3` | Output | FR3 | TXD to FR3 transceiver
-| 9 | `TXEN_FR_3` | Output | FR3 | TX_EN for FR3 transceiver
-| 8 | `RXD_FR_3` | Input | FR3 | RXD from FR3 transceiver
-| 16 | `TXD_FR_4` | Output | FR4 | TXD to FR4 transceiver
-| 22 | `TXEN_FR_4` | Output | FR4 | TX_EN for FR4 transceiver
-| 21 | `RXD_FR_4` | Input | FR4 | RXD from FR4 transceiver
-| 17 | `RELAY_FR_1_2` | Output | FR1/FR2 | Relay control for the FR1/FR2 pair
-| 18 | `RELAY_FR_3_4` | Output | FR3/FR4 | Relay control for the FR3/FR4 pair
-| 20 | `LED` | Output | Status | On-board/app status LED
-| 7 | `ISR` | Output | Measurement | Use a logic analyzer to measure the frame preparation time consumption.
-
-![Wiring diagram](imgs/wiring.png)
-**Note:**  
-You can use any FlexRay transceiver you have available. The following transceivers are pin-to-pin compatible and can be used interchangeably:
-- TLE9222
-- TJA1082
-- NCV7383
-
+Behaviour in short: after a normal power-on and a passing self-check the box flips to MITM as a pure relay; the comma enables injection. Any other reset, a failed self-check, or a transceiver/core fault leaves it in full bypass until the comma sends `ENTER_MITM`. In bypass the box never transmits on FlexRay but keeps forwarding what it hears.
 
 ### Build and flash
 
-```bash
-git clone https://github.com/dynm/pico-flexray/
-cd pico-flexray
-```
-
-Option 1: Visual Studio Code
-1. Install the [Raspberry Pi Pico extension](https://marketplace.visualstudio.com/items?itemName=raspberry-pi.raspberry-pi-pico)
-2. Open this repo, do not enable RISC-V instructions
-3. Click the Pico extension tab on the left panel
-4. Click "Switch Board" and select your Pico board
-5. Hold BOOT, plug USB, then you can release BOOT
-6. Click "Run Project (USB)"
-7. Done!
-
-Option 2: Command line
-Prerequisites:
-- Raspberry Pi Pico SDK 2.1.x (env var `PICO_SDK_PATH` or the VS Code Pico extension auto-setup)
-- `picotool` for flashing, or UF2 drag-and-drop
-
-Configure and build (default board is set in `CMakeLists.txt` to `pico2`):
+Prerequisites: Raspberry Pi Pico SDK 2.2.x (env var `PICO_SDK_PATH` or the VS Code Pico extension) and `picotool` 2.x.
 
 ```bash
-cd pico-flexray
-mkdir build && cd build
+cmake -S . -B build -G Ninja
 ninja -C build
 ```
 
-Artifacts are produced in `build/` (e.g., `pico_flexray.uf2`, `pico_flexray.elf`).
+Artifacts: `build/pico_flexray.uf2` (factory flashing) and `build/pico_flexray.bin` (CAN-FD OTA). The firmware version is `project(VERSION ...)` in `CMakeLists.txt`; it is reported in the heartbeat and stamped into the image for the bootrom's A/B selection, so **bump at least the patch for every image that will be flashed over the air**.
 
-Flash to device:
-- UF2: Hold BOOT, plug USB, then copy `build/pico_flexray.uf2` to the RPI-RP2 mass storage device.
-- Picotool: put the board in BOOTSEL or use reset-to-boot, then:
+Useful options: `-DFORWARD_DEFAULT_ALL=ON` (forward all FlexRay traffic from boot; default OFF = forward nothing until the comma subscribes), `-DCANFD_MAX_DATA_RATE=0` (never negotiate above 2 Mbit/s), `-DCONSOLE_OVER_USB=OFF` (UART-only console), `-DINJECT_SPLICE_OFFSET_BYTES=N` (see below).
+
+**Factory flash (PC, before shipping/installing):** hold BOOT on the XIAO while plugging in USB, then
 
 ```bash
-picotool load -f build/pico_flexray.uf2
+python tools/factory_flash.py --uf2 build/pico_flexray.uf2 --console COM5   # or /dev/ttyACM0
 ```
 
+This writes the A/B partition table (`partition_table.json`) and the first image, and confirms the image accepted itself. On USB power alone the TCAN4550 is unpowered; that's expected.
+
+**Field updates (over CAN-FD from the comma):** `tools/harness_box.py ota build/pico_flexray.bin --version X.Y.Z` is the reference implementation; the comma confirms the car is parked first, and a bad image rolls back by itself. `tools/harness_box.py` also sniffs heartbeats/forwarded traffic and sends every control command (`status`, `mitm`, `bypass`, `injector`, `subscribe`, `rate`, `reboot`), and `log [--verbose]` streams the box's console log over CAN-FD for development and testing.
+
 Run-time:
-- USB enumerates as a vendor-specific device (no CDC serial). Use UART for logs.
-- On boot, the app prints pin assignments and status, enables transceivers, and starts forwarding.
-
-### Adjusting pins or board
-
-If you use a different board or wiring, update the GPIO defines at the top of `src/main.c` and/or modify set(PICO_BOARD pico2 CACHE STRING "Board type") in CMakeLists.txt. Rebuild and reflash.
+- USB enumerates as a vendor-specific (Panda-compatible) device with a second CDC console interface (`CONSOLE_OVER_USB=ON`, the default). The box is never on USB in a car; this is for bench work.
+- The console prints the reset reason, boot partition, self-check result and periodic stats.
 
 ### Streaming with Cabana
 

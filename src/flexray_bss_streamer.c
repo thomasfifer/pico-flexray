@@ -32,22 +32,6 @@ volatile uint8_t fr2_ring_buffer[FR2_RING_SIZE_BYTES] __attribute__((aligned(FR2
 static volatile uint32_t fr1_prev_write_idx = 0;
 static volatile uint32_t fr2_prev_write_idx = 0;
 
-// ===================== FR3/FR4 (secondary) stream state =====================
-static uint dma_data_from_fr3_chan;
-static uint dma_data_from_fr4_chan;
-static uint dma_rearm_fr3_chan;
-static uint dma_rearm_fr4_chan;
-
-static PIO streamer_pio_fr34;
-static uint streamer_sm_fr3;
-static uint streamer_sm_fr4;
-
-volatile uint8_t fr3_ring_buffer[FR3_RING_SIZE_BYTES] __attribute__((aligned(FR3_RING_SIZE_BYTES)));
-volatile uint8_t fr4_ring_buffer[FR4_RING_SIZE_BYTES] __attribute__((aligned(FR4_RING_SIZE_BYTES)));
-
-static volatile uint32_t fr3_prev_write_idx = 0;
-static volatile uint32_t fr4_prev_write_idx = 0;
-
 // ===================== Shared state =====================
 #define DMA_BLOCK_COUNT_BYTES  (4096u | 0x10000000) // self trigger
 
@@ -60,8 +44,6 @@ volatile void *buffer_addresses[2] = {
 
 volatile int dma_inject_chan_to_fr1 = -1;
 volatile int dma_inject_chan_to_fr2 = -1;
-volatile int dma_inject_chan_to_fr3 = -1;
-volatile int dma_inject_chan_to_fr4 = -1;
 
 volatile uint32_t current_buffer_index = 0;
 
@@ -69,6 +51,24 @@ static inline uint32_t dma_ring_write_idx(uint dma_chan, volatile uint8_t *ring_
 {
     uint32_t wa = dma_channel_hw_addr(dma_chan)->write_addr;
     return (wa - (uint32_t)(uintptr_t)ring_base) & ring_mask;
+}
+
+// Read-only accessors for FR1's raw live ring buffer
+uint32_t __time_critical_func(streamer_fr1_prev_write_idx)(void)
+{
+    return fr1_prev_write_idx;
+}
+
+uint32_t __time_critical_func(streamer_fr1_current_write_idx)(void)
+{
+    return dma_ring_write_idx(dma_data_from_fr1_chan, fr1_ring_buffer, FR1_RING_MASK);
+}
+
+void __time_critical_func(streamer_fr1_read_bytes)(uint32_t start, uint8_t *out, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = fr1_ring_buffer[(start + i) & FR1_RING_MASK];
+    }
 }
 
 // ===================== Cross-core notification ring =====================
@@ -80,55 +80,6 @@ static volatile uint32_t notify_dropped = 0;
 
 static volatile uint16_t current_frame_id = 0;
 static volatile uint8_t current_cycle_count = 0;
-
-// Saturating counters per frame ID for FR3/FR4 source identification.
-// A frame must pass header CRC and be seen SOURCE_CONFIRM_THRESHOLD times
-// before it is considered confirmed on that channel.
-#define SOURCE_CONFIRM_THRESHOLD 3
-#define SOURCE_COUNTER_MAX       6
-
-static volatile uint8_t fr3_source_counts[2048];
-static volatile uint8_t fr4_source_counts[2048];
-
-static inline void record_frame_id(volatile uint8_t *counts, uint16_t frame_id)
-{
-    if (frame_id >= 2048) return;
-    uint8_t c = counts[frame_id];
-    if (c < SOURCE_COUNTER_MAX) counts[frame_id] = c + 1;
-}
-
-uint8_t lookup_frame_source(uint16_t frame_id)
-{
-    if (frame_id >= 2048) return FROM_UNKNOWN;
-    bool fr3 = fr3_source_counts[frame_id] >= SOURCE_CONFIRM_THRESHOLD;
-    bool fr4 = fr4_source_counts[frame_id] >= SOURCE_CONFIRM_THRESHOLD;
-    if (fr3 == fr4) return FROM_UNKNOWN;
-    return fr3 ? FROM_FR3 : FROM_FR4;
-}
-
-void clear_frame_source_bitmaps(void)
-{
-    memset((void *)fr3_source_counts, 0, sizeof(fr3_source_counts));
-    memset((void *)fr4_source_counts, 0, sizeof(fr4_source_counts));
-}
-
-static inline uint16_t header_crc_from_header(const uint8_t *header)
-{
-    return (uint16_t)(((uint16_t)(header[2] & 0x01) << 10) |
-                      ((uint16_t)header[3] << 2) |
-                      ((header[4] >> 6) & 0x03));
-}
-
-static inline bool ring_header_crc_valid(const volatile uint8_t *ring_base,
-                                         uint32_t start,
-                                         uint32_t ring_mask)
-{
-    uint8_t header[5];
-    for (uint32_t i = 0; i < sizeof(header); i++) {
-        header[i] = ring_base[(start + i) & ring_mask];
-    }
-    return calculate_flexray_header_crc(header) == header_crc_from_header(header);
-}
 
 void notify_queue_init(void)
 {
@@ -172,7 +123,6 @@ uint32_t notify_queue_dropped(void)
 // ===================== FR1/FR2 IRQ handler =====================
 void __time_critical_func(streamer_irq0_handler)(void)
 {
-    sio_hw->gpio_set = (1u << 7);
     uint32_t start_idx = 0;
 
     irq_handler_call_count++;
@@ -234,43 +184,6 @@ void __time_critical_func(streamer_irq0_handler)(void)
 
     uint32_t encoded = notify_encode(is_fr2, 0, ((irq_counter++) & 0x3FFFF), (uint16_t)idx);
     (void)notify_queue_push(encoded);
-    sio_hw->gpio_clr = (1u << 7);
-}
-
-// ===================== FR3/FR4 IRQ handler =====================
-// Only records frame IDs seen on each channel for demuxing FR1/FR2.
-// Does NOT push to the notify queue.
-void __time_critical_func(streamer_fr34_irq0_handler)(void)
-{
-    sio_hw->gpio_set = (1u << 7);
-    pio_interrupt_clear(streamer_pio_fr34, 3);
-
-    uint32_t fr3_idx_now = dma_ring_write_idx(dma_data_from_fr3_chan, fr3_ring_buffer, FR3_RING_MASK);
-    uint32_t fr4_idx_now = dma_ring_write_idx(dma_data_from_fr4_chan, fr4_ring_buffer, FR4_RING_MASK);
-
-    if (fr3_idx_now != fr3_prev_write_idx) {
-        uint32_t start = fr3_prev_write_idx;
-        if (ring_header_crc_valid(fr3_ring_buffer, start, FR3_RING_MASK)) {
-            uint8_t h0 = fr3_ring_buffer[(start + 0) & FR3_RING_MASK];
-            uint8_t h1 = fr3_ring_buffer[(start + 1) & FR3_RING_MASK];
-            uint16_t fid = (uint16_t)(((uint16_t)(h0 & 0x07) << 8) | h1);
-            record_frame_id(fr3_source_counts, fid);
-        }
-        fr3_prev_write_idx = fr3_idx_now;
-    }
-
-    if (fr4_idx_now != fr4_prev_write_idx) {
-        uint32_t start = fr4_prev_write_idx;
-        if (ring_header_crc_valid(fr4_ring_buffer, start, FR4_RING_MASK)) {
-            uint8_t h0 = fr4_ring_buffer[(start + 0) & FR4_RING_MASK];
-            uint8_t h1 = fr4_ring_buffer[(start + 1) & FR4_RING_MASK];
-            uint16_t fid = (uint16_t)(((uint16_t)(h0 & 0x07) << 8) | h1);
-            record_frame_id(fr4_source_counts, fid);
-        }
-        fr4_prev_write_idx = fr4_idx_now;
-    }
-
-    sio_hw->gpio_clr = (1u << 7);
 }
 
 // ===================== FR1/FR2 setup =====================
@@ -339,74 +252,4 @@ void setup_stream(PIO pio,
     pio_interrupt_clear(pio, 7);
     pio_sm_set_enabled(pio, sm_fr1, true);
     pio_sm_set_enabled(pio, sm_fr2, true);
-}
-
-// ===================== FR3/FR4 setup =====================
-void setup_stream_fr34(PIO pio,
-                       uint rx_pin_from_fr3, uint tx_en_pin_to_fr4,
-                       uint rx_pin_from_fr4, uint tx_en_pin_to_fr3)
-{
-    streamer_pio_fr34 = pio;
-
-    uint offset = pio_add_program(pio, &flexray_bss_streamer_program);
-    uint sm_fr3 = pio_claim_unused_sm(pio, true);
-    uint sm_fr4 = pio_claim_unused_sm(pio, true);
-
-    streamer_sm_fr3 = sm_fr3;
-    streamer_sm_fr4 = sm_fr4;
-
-    flexray_bss_streamer_program_init(pio, sm_fr3, offset, rx_pin_from_fr3, tx_en_pin_to_fr4);
-    flexray_bss_streamer_program_init(pio, sm_fr4, offset, rx_pin_from_fr4, tx_en_pin_to_fr3);
-
-    dma_data_from_fr3_chan = dma_claim_unused_channel(true);
-    dma_data_from_fr4_chan = dma_claim_unused_channel(true);
-    dma_channel_config dma_c_fr3 = dma_channel_get_default_config(dma_data_from_fr3_chan);
-    dma_channel_config dma_c_fr4 = dma_channel_get_default_config(dma_data_from_fr4_chan);
-    channel_config_set_transfer_data_size(&dma_c_fr3, DMA_SIZE_8);
-    channel_config_set_transfer_data_size(&dma_c_fr4, DMA_SIZE_8);
-    channel_config_set_read_increment(&dma_c_fr3, false);
-    channel_config_set_read_increment(&dma_c_fr4, false);
-    channel_config_set_write_increment(&dma_c_fr3, true);
-    channel_config_set_write_increment(&dma_c_fr4, true);
-    channel_config_set_dreq(&dma_c_fr3, pio_get_dreq(pio, sm_fr3, false));
-    channel_config_set_dreq(&dma_c_fr4, pio_get_dreq(pio, sm_fr4, false));
-
-    uint8_t fr3_ring_bits = 0;
-    if (FR3_RING_SIZE_BYTES > 1)
-    {
-        fr3_ring_bits = 32 - __builtin_clz(FR3_RING_SIZE_BYTES - 1);
-    }
-    channel_config_set_ring(&dma_c_fr3, true, fr3_ring_bits);
-
-    uint8_t fr4_ring_bits = 0;
-    if (FR4_RING_SIZE_BYTES > 1)
-    {
-        fr4_ring_bits = 32 - __builtin_clz(FR4_RING_SIZE_BYTES - 1);
-    }
-    channel_config_set_ring(&dma_c_fr4, true, fr4_ring_bits);
-
-    dma_rearm_fr3_chan = dma_claim_unused_channel(true);
-    dma_rearm_fr4_chan = dma_claim_unused_channel(true);
-    channel_config_set_chain_to(&dma_c_fr3, dma_rearm_fr3_chan);
-    channel_config_set_chain_to(&dma_c_fr4, dma_rearm_fr4_chan);
-
-    dma_channel_configure(dma_data_from_fr3_chan, &dma_c_fr3,
-                          (void *)fr3_ring_buffer,
-                          &pio->rxf[sm_fr3],
-                          DMA_BLOCK_COUNT_BYTES,
-                          true);
-    dma_channel_configure(dma_data_from_fr4_chan, &dma_c_fr4,
-                          (void *)fr4_ring_buffer,
-                          &pio->rxf[sm_fr4],
-                          DMA_BLOCK_COUNT_BYTES,
-                          true);
-
-    pio_set_irq0_source_enabled(pio, pis_interrupt3, true);
-    irq_set_exclusive_handler(pio_get_irq_num(pio, 0), streamer_fr34_irq0_handler);
-    irq_set_enabled(pio_get_irq_num(pio, 0), true);
-
-    pio_interrupt_clear(pio, 3);
-    pio_interrupt_clear(pio, 7);
-    pio_sm_set_enabled(pio, sm_fr3, true);
-    pio_sm_set_enabled(pio, sm_fr4, true);
 }

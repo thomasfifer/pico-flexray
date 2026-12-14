@@ -1,373 +1,287 @@
 #include <stdio.h>
-#include <limits.h>
 #include <string.h>
-#include "pico/stdlib.h"
-#include "hardware/gpio.h"
-#include "hardware/sync.h"
-#include "hardware/pio.h"
-#include "hardware/dma.h"
-#include "hardware/irq.h"
-#include "hardware/clocks.h"
-#include "hardware/regs/io_bank0.h"
-#include "hardware/structs/iobank0.h"
-#include "hardware/pll.h"
-#include "hardware/xosc.h"
-#include "hardware/timer.h"
-#include "pico/multicore.h"
 #include <unistd.h>
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "pico/flash.h"
+#include "hardware/clocks.h"
+#include "hardware/watchdog.h"
 #include "hardware/regs/addressmap.h"
 
+#include "board.h"
+#include "fw_version.h"
 #include "flexray_frame.h"
 #include "panda_usb.h"
 #include "flexray_bss_streamer.h"
 #include "flexray_forwarder_with_injector.h"
+#include "box_state.h"
+#include "canfd_link.h"
+#include "tcan4550.h"
+#include "ota.h"
+#include "log_stream.h"
+#include "inventory.h"
+#include "canfd_protocol.h"
 
-#define SRAM __attribute__((section(".data")))
-#define FLASH __attribute__((section(".rodata")))
+// Firmware for the FlexRay harness box:
+//   core1: PIO FlexRay streamer IRQs + the live-header injection poll loop
+//   core0: everything else -- frame parsing, CAN-FD link to the comma
+//          (heartbeat, control, forwarding, OTA), relay/fault state, USB bench
+//          interface, console
+
+#define HW_WATCHDOG_MS 1000
 
 extern char __end__;
-extern char __StackTop;
-extern char __StackLimit;
-
-static inline uintptr_t get_sp(void) {
-	uintptr_t sp;
-	__asm volatile ("mov %0, sp" : "=r"(sp));
-	return sp;
-}
-
-static void print_ram_usage(void) {
-	void *heap_end = sbrk(0);
-	uintptr_t sp = get_sp();
-
-	uintptr_t heap_start = (uintptr_t)&__end__;
-	uintptr_t stack_top = (uintptr_t)&__StackTop;
-	uintptr_t stack_limit = (uintptr_t)&__StackLimit;
-
-	size_t heap_used = (uintptr_t)heap_end - heap_start;
-	size_t stack_used = stack_top - sp;
-	size_t gap_heap_to_sp = sp - (uintptr_t)heap_end;   // remaining space between heap and sp
-	size_t stack_free = sp - stack_limit;               // remaining space in stack
-
-	printf("RAM usage: heap_used=%lu B, stack_used=%lu B, gap(heap->sp)=%lu B, stack_free=%lu B\n",
-	       (unsigned long)heap_used,
-	       (unsigned long)stack_used,
-	       (unsigned long)gap_heap_to_sp,
-	       (unsigned long)stack_free);
-}
-
-
-// --- Configuration ---
-
-// -- Streamer Pins --
-#define BGE_PIN 2
-#define STBN_PIN 3
-
-#define LED_PIN 20
-#define RELAY_FR_1_2 17
-#define RELAY_FR_3_4 18
-
-#define TXD_FR_1_PIN 28
-#define TXEN_FR_1_PIN 27
-#define RXD_FR_1_PIN 26
-
-#define TXD_FR_2_PIN 4
-#define TXEN_FR_2_PIN 5
-#define RXD_FR_2_PIN 6
-
-#define TXD_FR_3_PIN 10
-#define TXEN_FR_3_PIN 9
-#define RXD_FR_3_PIN 8
-
-#define TXD_FR_4_PIN 16
-#define TXEN_FR_4_PIN 22
-#define RXD_FR_4_PIN 21
-
-// Forward declaration for the Core 1 counter
-extern volatile uint32_t core1_sent_frame_count;
-
-
-void print_pin_assignments(void)
-{
-    printf("BGE Pin: %02d\n", BGE_PIN);
-    printf("STBN Pin: %02d\n", STBN_PIN);
-    printf("FR1 Transceiver Pins: RXD=%02d, TXD=%02d, TXEN=%02d\n", RXD_FR_1_PIN, TXD_FR_1_PIN, TXEN_FR_1_PIN);
-    printf("FR2 Transceiver Pins: RXD=%02d, TXD=%02d, TXEN=%02d\n", RXD_FR_2_PIN, TXD_FR_2_PIN, TXEN_FR_2_PIN);
-    printf("FR3 Transceiver Pins: RXD=%02d, TXD=%02d, TXEN=%02d\n", RXD_FR_3_PIN, TXD_FR_3_PIN, TXEN_FR_3_PIN);
-    printf("FR4 Transceiver Pins: RXD=%02d, TXD=%02d, TXEN=%02d\n", RXD_FR_4_PIN, TXD_FR_4_PIN, TXEN_FR_4_PIN);
-}
 
 typedef struct {
     uint32_t total_notif;
     uint32_t seq_gap;
-    uint32_t parsed_ok;
-    uint32_t valid;
     uint32_t len_mismatch;
     uint32_t len_ok;
-    uint32_t parse_fail;
     uint32_t source_fr1;
     uint32_t source_fr2;
-    uint32_t source_fr3;
-    uint32_t source_fr4;
     uint32_t overflow_len;
     uint32_t zero_len;
 } stream_stats_t;
 
-uint8_t FRAME_CACHE[262][10];
-
-static void stats_print(const stream_stats_t *s, uint32_t prev_total, uint32_t prev_valid)
+static void print_stats(const stream_stats_t *s, uint32_t secs)
 {
-    uint32_t total_fps = (s->len_ok - prev_total) / 5;
-    uint32_t valid_fps = (s->valid - prev_valid) / 5;
+    static uint32_t prev_len_ok, prev_valid;
+    uint32_t total_fps = (s->len_ok - prev_len_ok) / secs;
+    uint32_t valid_fps = (g_flexray_rx_stats.valid_frames - prev_valid) / secs;
+    prev_len_ok = s->len_ok;
+    prev_valid = g_flexray_rx_stats.valid_frames;
 
-    printf("Ring Stats: total=%lu seq_gap=%lu src[FR1=%lu,FR2=%lu,FR3=%lu,FR4=%lu] len_ok=%lu len_mis=%lu overflow=%lu zero=%lu parse_fail=%lu valid=%lu | fps[frames=%lu/s,valid=%lu/s]\n",
-           s->total_notif, s->seq_gap, s->source_fr1, s->source_fr2,
-           s->source_fr3, s->source_fr4,
-           s->len_ok, s->len_mismatch, s->overflow_len, s->zero_len,
-           s->parse_fail, s->valid, total_fps, valid_fps);
-    printf("Notify dropped=%lu\n", notify_queue_dropped());
-}
+    printf("Ring: notif=%lu seq_gap=%lu src[FR1=%lu FR2=%lu] len_ok=%lu len_mis=%lu overflow=%lu zero=%lu "
+           "parse_fail=%lu valid=%lu null=%lu | fps[frames=%lu valid=%lu] notify_dropped=%lu\n",
+           (unsigned long)s->total_notif, (unsigned long)s->seq_gap, (unsigned long)s->source_fr1,
+           (unsigned long)s->source_fr2, (unsigned long)s->len_ok, (unsigned long)s->len_mismatch,
+           (unsigned long)s->overflow_len, (unsigned long)s->zero_len,
+           (unsigned long)g_flexray_rx_stats.parse_fail, (unsigned long)g_flexray_rx_stats.valid_frames,
+           (unsigned long)g_flexray_rx_stats.null_frames, (unsigned long)total_fps, (unsigned long)valid_fps,
+           (unsigned long)notify_queue_dropped());
+    printf("Box: %s bypass_reason=%d ERRN1=%d ERRN2=%d injector=%d buy_pending=%d\n",
+           box_is_mitm() ? "MITM" : "BYPASS", (int)box_bypass_reason(), box_errn_fr1_ok(), box_errn_fr2_ok(),
+           injector_is_enabled(), ota_buy_pending());
+    // CAN-FD link: TEC climbing to 128 with LEC 3 (ACK) means nothing on the wire acknowledges the box.
+    tcan_status_t ts;
+    tcan_get_status(&ts);
+    printf("Link: ready=%d tec=%u rec=%u passive=%d bus_off=%d lec=%u dlec=%u tx=%lu rx=%lu rx_lost=%lu bo=%lu init_rec=%lu spierr=%lu\n",
+           tcan_ready(), ts.tec, ts.rec, ts.error_passive, ts.bus_off, ts.last_error_code, ts.last_data_error_code,
+           (unsigned long)ts.tx_count, (unsigned long)ts.rx_count, (unsigned long)ts.rx_lost_count,
+           (unsigned long)ts.bus_off_count, (unsigned long)ts.init_recoveries, (unsigned long)ts.spi_error_count);
+    if (tcan_ready()) {
+        // PSR.ACT: 0 synchronizing (no 11 recessive bits seen yet), 1 idle, 2 receiving, 3 transmitting
+        uint32_t psr, txbrp, txfqs;
+        tcan_get_link_regs(&psr, &txbrp, &txfqs);
+        printf("Link: psr=0x%08lx act=%lu txbrp=0x%08lx tx_fifo_free=%lu\n", (unsigned long)psr,
+               (unsigned long)((psr >> 3) & 3u), (unsigned long)txbrp, (unsigned long)(txfqs & 0x3Fu));
+    }
 
-void core1_entry(void)
-{
-    setup_stream(pio0,
-                 RXD_FR_1_PIN, TXEN_FR_2_PIN,
-                 RXD_FR_2_PIN, TXEN_FR_1_PIN);
+    injection_shared_funnel_t shared;
+    injection_get_shared_funnel(&shared);
+    static injection_shared_funnel_t shared_prev;
+    printf("Injection shared funnel (/s): boundary=%lu stale=%lu header_read=%lu crc_fail=%lu\n",
+           (unsigned long)((shared.boundary - shared_prev.boundary) / secs),
+           (unsigned long)((shared.stale_boundary - shared_prev.stale_boundary) / secs),
+           (unsigned long)((shared.header_read - shared_prev.header_read) / secs),
+           (unsigned long)((shared.header_crc_fail - shared_prev.header_crc_fail) / secs));
+    shared_prev = shared;
 
-    setup_stream_fr34(pio1,
-                      RXD_FR_3_PIN, TXEN_FR_4_PIN,
-                      RXD_FR_4_PIN, TXEN_FR_3_PIN);
-    while (1)
-    {
-        __wfi();
+    // Comparing consecutive stages' rates pinpoints which stage stops seeing
+    // traffic (see the funnel counters' comment in flexray_fowarder_with_injector.c).
+    static injection_channel_funnel_t prev[MAX_INJECTION_CHANNELS];
+    for (uint8_t i = 0; i < MAX_INJECTION_CHANNELS; i++) {
+        injection_channel_funnel_t f;
+        injection_channel_get_funnel(i, &f);
+        if (!f.configured) {
+            continue;
+        }
+        printf("Injection channel %u (target_id=0x%03X, /s): id_match=%lu full_match=%lu not_armed=%lu inject_fire=%lu\n",
+               i, f.target_id,
+               (unsigned long)((f.id_match - prev[i].id_match) / secs),
+               (unsigned long)((f.full_match - prev[i].full_match) / secs),
+               (unsigned long)((f.not_armed - prev[i].not_armed) / secs),
+               (unsigned long)((f.inject_fire - prev[i].inject_fire) / secs));
+        prev[i] = f;
     }
 }
 
-void setup_pins(void)
+static void core1_entry(void)
 {
-    // disable transceiver
-    gpio_init(BGE_PIN);
-    gpio_set_dir(BGE_PIN, GPIO_OUT);
-    gpio_put(BGE_PIN, 0);
+    // Allow core0 to park this core during flash operations (OTA, settings,
+    // TBYB buy). Those only ever happen while the relay is in bypass.
+    flash_safe_execute_core_init();
 
-    gpio_init(STBN_PIN);
-    gpio_set_dir(STBN_PIN, GPIO_OUT);
-    gpio_put(STBN_PIN, 0);
+    setup_stream(pio0, RXD_FR_1_PIN, TXEN_FR_2_PIN, RXD_FR_2_PIN, TXEN_FR_1_PIN);
 
-    gpio_pull_up(TXEN_FR_1_PIN);
-    gpio_pull_up(TXEN_FR_2_PIN);
-    gpio_pull_up(TXEN_FR_3_PIN);
-    gpio_pull_up(TXEN_FR_4_PIN);
+    // Busy-poll the live-header injection watch (see injection_poll_task()'s
+    // header comment); it returns immediately when injection is disabled.
+    while (1) {
+        injection_poll_task();
+        core1_alive_counter++;
+    }
+}
 
-    gpio_init(RXD_FR_1_PIN);
-    gpio_set_dir(RXD_FR_1_PIN, GPIO_IN);
-    gpio_init(RXD_FR_2_PIN);
-    gpio_set_dir(RXD_FR_2_PIN, GPIO_IN);
+// Drain FlexRay frame-end notifications from core1 and process the frames.
+static void process_flexray(stream_stats_t *stats, uint32_t max_notifications)
+{
+    static uint16_t last_end_idx_fr1 = 0;
+    static uint16_t last_end_idx_fr2 = 0;
+    static uint32_t last_seq = 0;
+    static uint8_t temp_buffer[MAX_FRAME_BUF_SIZE_BYTES];
 
-    gpio_init(RXD_FR_3_PIN);
-    gpio_set_dir(RXD_FR_3_PIN, GPIO_IN);
-    gpio_init(RXD_FR_4_PIN);
-    gpio_set_dir(RXD_FR_4_PIN, GPIO_IN);
+    uint32_t encoded;
+    while (max_notifications-- > 0 && notify_queue_pop(&encoded)) {
+        notify_info_t info;
+        notify_decode(encoded, &info);
 
-    gpio_pull_up(RXD_FR_1_PIN);
-    gpio_pull_up(RXD_FR_2_PIN);
-    gpio_pull_up(RXD_FR_3_PIN);
-    gpio_pull_up(RXD_FR_4_PIN);
+        stats->total_notif++;
+        if (stats->total_notif > 1 && ((info.seq - last_seq) & 0x3FFFF) != 1) stats->seq_gap++;
+        last_seq = info.seq;
 
-    gpio_init(RELAY_FR_1_2);
-    gpio_set_dir(RELAY_FR_1_2, GPIO_OUT);
-    gpio_put(RELAY_FR_1_2, 1);
-    sleep_ms(500);
-    gpio_init(RELAY_FR_3_4);
-    gpio_set_dir(RELAY_FR_3_4, GPIO_OUT);
-    gpio_put(RELAY_FR_3_4, 1);
+        volatile uint8_t *ring_base;
+        uint16_t ring_mask, prev_end;
+        uint8_t source;
+        if (info.is_fr2) {
+            stats->source_fr2++;
+            ring_base = fr2_ring_buffer;
+            ring_mask = FR2_RING_MASK;
+            prev_end = last_end_idx_fr2;
+            source = FROM_FR2;
+        } else {
+            stats->source_fr1++;
+            ring_base = fr1_ring_buffer;
+            ring_mask = FR1_RING_MASK;
+            prev_end = last_end_idx_fr1;
+            source = FROM_FR1;
+        }
 
-    // delay enabling pins to avoid glitch
-    sleep_ms(100);
+        uint16_t len = (uint16_t)((info.end_idx - prev_end) & ring_mask);
+        if (info.is_fr2) last_end_idx_fr2 = info.end_idx;
+        else last_end_idx_fr1 = info.end_idx;
 
-    // enable transceiver
-    gpio_put(BGE_PIN, 1);
-    gpio_put(STBN_PIN, 1);
+        if (len == 0 || len > MAX_FRAME_BUF_SIZE_BYTES) {
+            if (len == 0) stats->zero_len++;
+            else stats->overflow_len++;
+            continue;
+        }
 
-    // Debug profiling pin: GPIO7 low = idle, high = ISR processing
-    gpio_init(7);
-    gpio_set_dir(7, GPIO_OUT);
-    gpio_put(7, 0);
+        uint16_t start = (uint16_t)((info.end_idx - len) & ring_mask);
+        uint16_t first = (uint16_t)((len <= (ring_mask + 1 - start)) ? len : (ring_mask + 1 - start));
+        memcpy(temp_buffer, (const void *)(ring_base + start), first);
+        if (first < len) {
+            memcpy(temp_buffer + first, (const void *)ring_base, (size_t)(len - first));
+        }
 
-	// On-board LED
-	gpio_init(LED_PIN);
-	gpio_set_dir(LED_PIN, GPIO_OUT);
+        uint16_t pos = 0;
+        while ((uint16_t)(len - pos) >= 8) {
+            uint8_t *header = temp_buffer + pos;
+            uint8_t payload_len_words = (header[2] >> 1) & 0x7F;
+            uint16_t expected_len = (uint16_t)(5 + (payload_len_words * 2) + 3);
+            if ((uint16_t)(len - pos) < expected_len) {
+                stats->len_mismatch++;
+                break;
+            }
+            stats->len_ok++;
+
+            flexray_frame_t frame;
+            if (!parse_frame_from_slice(header, expected_len, source, &frame)) {
+                g_flexray_rx_stats.parse_fail++;
+                pos = (uint16_t)(pos + 1);
+                continue;
+            }
+            if (is_valid_frame(&frame, header)) {
+                g_flexray_rx_stats.valid_frames++;
+                try_cache_last_target_frame(frame.frame_id, frame.cycle_count, expected_len, header);
+                injection_channel_observe_frame(frame.source, frame.frame_id, frame.cycle_count, expected_len, header);
+
+                // Null frame indicator (header byte 0 bit 5) clear = null frame:
+                // its payload carries no data, so don't forward it.
+                bool null_frame = ((frame.indicators >> 2) & 1u) == 0;
+                // The inventory counts null slots too. In bypass the halves are bridged, so the side is unknown.
+                inventory_record(!box_is_mitm() ? FWD_SRC_BYPASS : (source == FROM_FR1 ? FWD_SRC_ECU : FWD_SRC_VEHICLE),
+                                 frame.frame_id, frame.cycle_count, frame.payload_length_words, null_frame);
+                if (null_frame) {
+                    g_flexray_rx_stats.null_frames++;
+                } else {
+                    canfd_link_forward_frame(source, frame.frame_id, frame.cycle_count, frame.payload,
+                                             (uint8_t)(frame.payload_length_words * 2));
+                }
+                panda_flexray_fifo_push(&frame);
+            }
+            pos = (uint16_t)(pos + expected_len);
+        }
+    }
 }
 
 int main(void)
 {
-    setup_pins();
+    // Relay de-energized, transmitters blocked, TCAN reset held inactive --
+    // before anything else, including clock setup.
+    box_early_init();
 
+    // 100 MHz: the PIO programs oversample the 10 Mbit/s FlexRay bus 10x with an
+    // integer clock divider.
     bool clock_configured = set_sys_clock_khz(100000, true);
-    stdio_init_all();
-    printf("static_used=%lu B\n", (unsigned long)((uintptr_t)&__end__ - (uintptr_t)SRAM_BASE));
-    print_ram_usage();
-    // Initialize Panda USB interface
+
+    // USB (panda vendor interface + optional CDC console) before stdio, since we
+    // own TinyUSB init -- see PICO_STDIO_USB_ENABLE_TINYUSB_INIT.
     panda_usb_init();
-    // Initialize cross-core notification queue before starting streams
+    stdio_init_all();
+    log_stream_init();   // capture the console from here on, incl. the boot log
+
+    box_capture_reset_reason();
+    printf("\n--- pico-flexray harness box fw %u.%u.%u (%08lx), hw 0x%02x ---\n",
+           FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, (unsigned long)FW_GIT_HASH, BOARD_HW_ID);
+    printf("sys clock %lu Hz%s, static RAM %lu B\n", (unsigned long)clock_get_hz(clk_sys),
+           clock_configured ? "" : " (100 MHz request FAILED)",
+           (unsigned long)((uintptr_t)&__end__ - (uintptr_t)SRAM_BASE));
+
+    // FlexRay receive path. Transceivers are still in standby with their
+    // transmitters blocked, so nothing reaches the bus yet.
     notify_queue_init();
-    // --- Set system clock to 100MHz (RP2350) ---
-    // make PIO clock div has no fraction, reduce jitter
-    if (!clock_configured)
-    {
-        printf("Warning: Failed to set system clock, using default\n");
-    }
-    else
-    {
-        printf("System clock set to 125MHz\n");
-    }
-
-    print_pin_assignments();
-
-    printf("Actual system clock: %lu Hz\n", clock_get_hz(clk_sys));
-    printf("\n--- FlexRay Continuous Streaming Bridge (Forwarder Mode) ---\n");
-
     multicore_launch_core1(core1_entry);
-    sleep_ms(500);
+    sleep_ms(50);
+    setup_forwarder_with_injector(pio2, RXD_FR_1_PIN, TXD_FR_2_PIN, RXD_FR_2_PIN, TXD_FR_1_PIN);
+    box_set_forwarder_ready();
+    box_force_tx_off();   // PIO pin setup may have dropped the TXEN override
 
+    // Needs core1 to be a flash-lockout victim (done first thing in core1_entry).
+    ota_boot_init();
 
-    setup_forwarder_with_injector(pio2,
-                                  RXD_FR_1_PIN, TXD_FR_2_PIN,
-                                  RXD_FR_2_PIN, TXD_FR_1_PIN,
-                                  RXD_FR_3_PIN, TXD_FR_4_PIN,
-                                  RXD_FR_4_PIN, TXD_FR_3_PIN);
+    canfd_link_init();
 
-    stream_stats_t stats = (stream_stats_t){0};
+    box_transceivers_on();
+    sleep_ms(50);
+    box_boot_decide();
 
-    uint8_t temp_buffer[MAX_FRAME_BUF_SIZE_BYTES];
+    bool watchdog_on = false;
+    absolute_time_t next_stats = make_timeout_time_ms(5000);
+    stream_stats_t stats = {0};
 
-	absolute_time_t next_stats_print_time = make_timeout_time_ms(5000);
-	absolute_time_t next_led_toggle_time = make_timeout_time_ms(500);
-	bool led_on = false;
-    // Track previous len_ok to compute parsed-frames FPS
-    uint32_t prev_total = 0;
-    uint32_t prev_valid = 0;
+    while (true) {
+        // Our own watchdog stays off while running an unconfirmed (TBYB) image:
+        // the bootrom's TBYB watchdog is armed then, and must be allowed to
+        // revert a bad update.
+        if (!watchdog_on && !ota_buy_pending()) {
+            watchdog_enable(HW_WATCHDOG_MS, true);
+            watchdog_on = true;
+        }
+        if (watchdog_on) {
+            watchdog_update();
+        }
 
-    while (true)
-    {
         panda_usb_task();
-		if (time_reached(next_led_toggle_time))
-		{
-			next_led_toggle_time = make_timeout_time_ms(500);
-			led_on = !led_on;
-			gpio_put(LED_PIN, led_on);
-		}
-        if (time_reached(next_stats_print_time))
-        {
-            next_stats_print_time = make_timeout_time_ms(5000);
-            stats_print(&stats, prev_total, prev_valid);
-            prev_total = stats.len_ok;
-            prev_valid = stats.valid;
-            print_ram_usage();
+        process_flexray(&stats, 32);
+        canfd_link_task();
+        box_task();
+
+        if (time_reached(next_stats)) {
+            // Stats every second at the verbose log level, every 5 s otherwise.
+            static uint32_t stats_secs = 5;
+            print_stats(&stats, stats_secs);
+            stats_secs = log_stream_level() >= LOG_LEVEL_VERBOSE ? 1 : 5;
+            next_stats = make_timeout_time_ms(stats_secs * 1000);
         }
-
-        // Consume frame-end notifications from core1 (FR1/FR2 only;
-        // FR3/FR4 ISR just records frame IDs for channel demuxing)
-        static uint16_t last_end_idx_fr1 = 0;
-        static uint16_t last_end_idx_fr2 = 0;
-        static uint32_t last_seq = 0;
-
-        uint32_t encoded;
-        if (!notify_queue_pop(&encoded))
-        {
-            panda_usb_task();
-            __wfe();
-            continue;
-        }
-        do {
-            notify_info_t info; notify_decode(encoded, &info);
-
-            stats.total_notif++;
-            if (stats.total_notif > 1 && ((info.seq - last_seq) & 0x3FFFF) != 1) stats.seq_gap++;
-            last_seq = info.seq;
-
-            if (info.is_fr2) stats.source_fr2++;
-            else stats.source_fr1++;
-
-            volatile uint8_t *ring_base;
-            uint16_t ring_mask;
-            uint16_t prev_end;
-            uint8_t source;
-
-            if (info.is_fr2) {
-                ring_base = fr2_ring_buffer;
-                ring_mask = FR2_RING_MASK;
-                prev_end = last_end_idx_fr2;
-                source = FROM_FR2;
-            } else {
-                ring_base = fr1_ring_buffer;
-                ring_mask = FR1_RING_MASK;
-                prev_end = last_end_idx_fr1;
-                source = FROM_FR1;
-            }
-
-            uint16_t len = (uint16_t)((info.end_idx - prev_end) & ring_mask);
-
-            if (len == 0 || len > MAX_FRAME_BUF_SIZE_BYTES)
-            {
-                if (info.is_fr2) last_end_idx_fr2 = info.end_idx;
-                else last_end_idx_fr1 = info.end_idx;
-                if (len == 0) stats.zero_len++;
-                else stats.overflow_len++;
-                continue;
-            }
-
-            uint16_t start = (uint16_t)((info.end_idx - len) & ring_mask);
-            uint16_t first = (uint16_t)((len <= (ring_mask + 1 - start)) ? len : (ring_mask + 1 - start));
-            memcpy(temp_buffer, (const void *)(ring_base + start), first);
-            if (first < len)
-            {
-                memcpy(temp_buffer + first, (const void *)ring_base, (size_t)(len - first));
-            }
-
-            uint16_t pos = 0;
-            while ((uint16_t)(len - pos) >= 8)
-            {
-                uint8_t *header = temp_buffer + pos;
-                uint8_t payload_len_words = (header[2] >> 1) & 0x7F;
-                uint16_t expected_len = (uint16_t)(5 + (payload_len_words * 2) + 3);
-                if (expected_len == 0 || expected_len > FRAME_BUF_SIZE_BYTES) {
-                    stats.len_mismatch++;
-                    break;
-                }
-                if ((uint16_t)(len - pos) < expected_len) {
-                    break;
-                }
-
-                stats.len_ok++;
-
-                flexray_frame_t frame;
-                if (!parse_frame_from_slice(header, expected_len, source, &frame))
-                {
-                    stats.parse_fail++;
-                    pos = (uint16_t)(pos + 1);
-                    continue;
-                }
-                else if (is_valid_frame(&frame, header))
-                {
-                    stats.valid++;
-
-                    uint8_t demuxed = lookup_frame_source(frame.frame_id);
-                    if (demuxed != FROM_UNKNOWN) {
-                        frame.source |= demuxed;
-                        if (demuxed & FROM_FR3) stats.source_fr3++;
-                        if (demuxed & FROM_FR4) stats.source_fr4++;
-                    }
-                    try_cache_last_target_frame(frame.frame_id, frame.cycle_count, expected_len, header);
-                    panda_flexray_fifo_push(&frame);
-                }
-
-                pos = (uint16_t)(pos + expected_len);
-            }
-
-            if (info.is_fr2) last_end_idx_fr2 = info.end_idx;
-            else last_end_idx_fr1 = info.end_idx;
-        } while (notify_queue_pop(&encoded));
     }
-
-    return 0;
 }

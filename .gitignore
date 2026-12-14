@@ -1,4 +1,5 @@
 build
+build-xiao
 !.vscode/*
 .DS_Store
 unused

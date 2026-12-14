@@ -7,6 +7,8 @@
 #include "flexray_frame.h"
 #include "flexray_fifo.h"
 #include "flexray_forwarder_with_injector.h"
+#include "canfd_link.h"
+#include "canfd_protocol.h"
 #include <string.h>
 
 // Add near top after includes
@@ -55,45 +57,89 @@ static bool handle_control_write(uint8_t rhport, tusb_control_request_t const *r
 static bool handle_control_data_stage(tusb_control_request_t const *request, uint8_t const *data, uint16_t len);
 static bool try_send_from_fifo(const char *context);
 // ------------------------------------------------------------
-// Vendor OUT protocol (host -> device)
-//  op 0x90: Push override replacement slice
-//    [0x90][u16 id][u8 base][u16 len][len bytes slice]
-//    - id must match a trigger_rule_t.target_id; base must match rule.cycle_base
-//    - len must equal rule.replace_len
-//  op 0x91: Set injector enable
-//    [0x91][u8 enabled]
+// USB transport layout
+//
+// reserved exclusively for panda-protocol CAN packets
 // ------------------------------------------------------------
-static void handle_vendor_out_payload(const uint8_t *data, uint16_t len)
+
+// Last CMD_ACK produced for a USB-originated command (PANDA_FLEXRAY_BOX_CMD_REPLY).
+static uint8_t usb_cmd_reply[64];
+static uint8_t usb_cmd_reply_len;
+
+static void usb_box_cmd(uint8_t cmd, const uint8_t *args, uint8_t arg_len)
 {
-    uint32_t off = 0;
-    while ((uint16_t)(len - off) >= 1) {
-        uint8_t op = data[off++];
-        if (op == 0x90) {
-            if ((uint16_t)(len - off) < 5) {
-                break;
-            }
-            uint16_t id = (uint16_t)(data[off] | ((uint16_t)data[off + 1] << 8));
-            uint8_t base = data[off + 2];
-            uint16_t flen = (uint16_t)(data[off + 3] | ((uint16_t)data[off + 4] << 8));
-            off += 5;
-            if ((uint16_t)(len - off) < flen) {
-                break;
-            }
-            (void)injector_submit_override(id, base, flen, &data[off]);
-            off += flen;
-        } else if (op == 0x91) {
-            if ((uint16_t)(len - off) < 1) {
-                break;
-            }
-            bool en = data[off++] != 0;
-            injector_set_enabled(en);
-        } else if (op == 0x00) {
-            continue;
-        } else {
-            // Unknown op: stop parsing this buffer
-            break;
+    uint8_t frame[64];
+    if (arg_len > sizeof(frame) - 4) {
+        arg_len = sizeof(frame) - 4;
+    }
+    frame[0] = CTRL_PROTO_VERSION;
+    frame[1] = cmd;
+    frame[2] = 0;
+    frame[3] = arg_len;
+    memcpy(&frame[4], args, arg_len);
+    usb_cmd_reply_len = canfd_link_dispatch_cmd(frame, (uint8_t)(4 + arg_len), usb_cmd_reply);
+}
+
+// Panda CAN-packet wire format:
+//   header[0] = (dlc<<4) | (bus<<1) | fd
+//   header[1..4] = little-endian (address<<3)|(extended<<2)
+//   header[5] = XOR checksum over header[0..4] and dat, s.t. XOR of the
+//     whole packet (header[0..5]+dat) is 0
+#define CANPACKET_HEAD_SIZE 6
+static const uint8_t can_dlc_to_len[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64};
+
+// Reassembly buffer for CAN-send packets on EP3 OUT
+static uint8_t can_send_accum[CANPACKET_HEAD_SIZE + MAX_FRAME_PAYLOAD_BYTES];
+static uint16_t can_send_accum_len = 0;
+
+static void handle_can_send_chunk(const uint8_t *data, uint16_t len)
+{
+    if ((uint32_t)can_send_accum_len + len > sizeof(can_send_accum)) {
+        printf("CAN send accum overflow (%u + %u > %u), resyncing\n",
+               can_send_accum_len, len, (unsigned)sizeof(can_send_accum));
+        can_send_accum_len = 0;
+        if (len > sizeof(can_send_accum)) {
+            return; // this chunk alone can never fit; nothing more we can do with it
         }
     }
+    memcpy(&can_send_accum[can_send_accum_len], data, len);
+    can_send_accum_len = (uint16_t)(can_send_accum_len + len);
+
+    uint32_t off = 0;
+    while ((uint16_t)(can_send_accum_len - off) >= CANPACKET_HEAD_SIZE) {
+        const uint8_t *header = &can_send_accum[off];
+        uint8_t dlc = (header[0] >> 4) & 0x0F;
+        uint16_t dat_len = can_dlc_to_len[dlc];
+        if ((uint16_t)(can_send_accum_len - off - CANPACKET_HEAD_SIZE) < dat_len) {
+            break; // incomplete packet -- wait for more data
+        }
+        const uint8_t *dat = &can_send_accum[off + CANPACKET_HEAD_SIZE];
+
+        uint8_t checksum = 0;
+        for (int i = 0; i < CANPACKET_HEAD_SIZE; i++) {
+            checksum ^= header[i];
+        }
+        for (uint16_t i = 0; i < dat_len; i++) {
+            checksum ^= dat[i];
+        }
+
+        if (checksum == 0) {
+            uint32_t word_4b = (uint32_t)header[1] | ((uint32_t)header[2] << 8) |
+                                ((uint32_t)header[3] << 16) | ((uint32_t)header[4] << 24);
+            uint16_t address = (uint16_t)(word_4b >> 3);
+            // No-op if address doesn't match any configured injection channel
+            (void)injection_channel_submit_payload(address, dat, dat_len);
+        } else {
+            printf("CAN send packet checksum mismatch, dropping\n");
+        }
+        off += CANPACKET_HEAD_SIZE + dat_len;
+    }
+
+    uint16_t remaining = (uint16_t)(can_send_accum_len - off);
+    if (remaining > 0 && off > 0) {
+        memmove(can_send_accum, &can_send_accum[off], remaining);
+    }
+    can_send_accum_len = remaining;
 }
 
 
@@ -121,13 +167,24 @@ void panda_usb_init(void)
 void panda_usb_task(void)
 {
     tud_task();
+#if CONSOLE_OVER_USB
+    // Lets the box be reflashed over USB without touching the board.
+    cdc_line_coding_t lc;
+    tud_cdc_get_line_coding(&lc);
+    if (lc.bit_rate == 1200) {
+        sleep_ms(20);   // let the host see the SET_LINE_CODING status stage
+        reset_usb_boot(0, 0);
+    }
+#endif
 }
 
 // TinyUSB vendor control transfer callback - this overrides the weak default implementation
+#define VENDOR_CONTROL_BUFFER_SIZE FLEXRAY_CTRL_DATA_MAX
+
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request)
 {
     static tusb_control_request_t current_request_local;
-    static uint8_t control_buffer[CFG_TUD_ENDPOINT0_SIZE];
+    static uint8_t control_buffer[VENDOR_CONTROL_BUFFER_SIZE];
 
     switch (stage)
     {
@@ -147,6 +204,10 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
             // OUT request
             if (request->wLength > 0)
             {
+                if (request->wLength > sizeof(control_buffer))
+                {
+                    return false; // oversized control transfer, reject
+                }
                 // OUT with data: provide buffer for TinyUSB to receive data
                 return tud_control_xfer(rhport, request, control_buffer, request->wLength);
             }
@@ -230,18 +291,6 @@ static bool handle_control_read(uint8_t rhport, tusb_control_request_t const *re
         // printf("Control Read: GET_CAN_HEALTH_STATS\n");
         break;
 
-    // case PANDA_GET_MCU_UID:
-    // {
-    //     pico_unique_board_id_t uid;
-    //     pico_get_unique_board_id(&uid);
-    //     // On Pico, UID is 8 bytes. Panda expects 12. Pad with 0s.
-    //     memset(response_data, 0, 12);
-    //     memcpy(response_data, uid.id, PICO_UNIQUE_BOARD_ID_SIZE_BYTES);
-    //     response_len = 12;
-    //     // printf("Control Read: GET_MCU_UID\n");
-    // }
-    // break;
-
     case PANDA_GET_HEALTH_PACKET:
         struct health_t * health = (struct health_t*)response_data;
         health->uptime_pkt = 0;
@@ -299,6 +348,11 @@ static bool handle_control_read(uint8_t rhport, tusb_control_request_t const *re
         response_data[2] = 5;
         response_len = 3;
         // printf("Control Read: PANDA_GET_VERSIONS\n");
+        break;
+
+    case PANDA_FLEXRAY_BOX_CMD_REPLY:
+        response_len = usb_cmd_reply_len;
+        memcpy(response_data, usb_cmd_reply, response_len);
         break;
 
     case PANDA_UART_READ:
@@ -361,7 +415,7 @@ static bool handle_control_write(uint8_t rhport, tusb_control_request_t const *r
         break;
 
     case PANDA_HEARTBEAT:
-        // printf("Control Write: HEARTBEAT\n");
+        canfd_link_touch_host_heartbeat();
         handled = true;
         break;
 
@@ -399,6 +453,22 @@ static bool handle_control_write(uint8_t rhport, tusb_control_request_t const *r
         // printf("Control Write: DISABLE_HEARTBEAT_CHECKS\n");
         handled = true;
         break;
+
+    case PANDA_FLEXRAY_INJECTOR_ENABLE: {
+        // wValue = enabled (0/1)
+        uint8_t en = request->wValue != 0;
+        usb_box_cmd(CMD_INJECTOR_ENABLE, &en, 1);
+        handled = true;
+        break;
+    }
+
+    case PANDA_FLEXRAY_CHANNEL_UNCONFIGURE: {
+        // wValue = target_id
+        uint8_t id[2] = {(uint8_t)request->wValue, (uint8_t)(request->wValue >> 8)};
+        usb_box_cmd(CMD_CHANNEL_UNCONFIGURE, id, 2);
+        handled = true;
+        break;
+    }
 
     default:
         printf("Control Write: Unknown request 0x%02x\n", request->bRequest);
@@ -464,6 +534,43 @@ static bool handle_control_data_stage(tusb_control_request_t const *request, uin
         }
         return true;
 
+    case PANDA_FLEXRAY_INJECT_OVERRIDE:
+        // [u16 id][u8 base][u16 len][len bytes slice] -- adjacency mechanism
+        if (len >= 5) {
+            uint16_t id = (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
+            uint8_t base = data[2];
+            uint16_t flen = (uint16_t)(data[3] | ((uint16_t)data[4] << 8));
+            if ((uint16_t)(len - 5) >= flen) {
+                (void)injector_submit_override(id, base, flen, &data[5]);
+            }
+        }
+        return true;
+
+    case PANDA_FLEXRAY_CHANNEL_CONFIGURE:
+        // [u8 version][u8 field_len][field_len bytes of fields] -- identical to
+        // CMD_CHANNEL_CONFIGURE's args; see docs/canfd_protocol.md.
+        usb_box_cmd(CMD_CHANNEL_CONFIGURE, data, (uint8_t)(len > 60 ? 60 : len));
+        return true;
+
+    case PANDA_FLEXRAY_BOX_CMD:
+        usb_cmd_reply_len = canfd_link_dispatch_cmd(data, (uint8_t)(len > 64 ? 64 : len), usb_cmd_reply);
+        return true;
+
+    case PANDA_FLEXRAY_CHANNEL_SUBMIT:
+        // [u16 target_id][u16 len][len bytes payload] -- manual/debug path.
+        // The primary path for a real openpilot integration is a normal CAN
+        // send on EP3 (see handle_can_send_chunk()); this control-transfer
+        // path exists for bench-test / manual tooling that doesn't want to
+        // speak the full real-panda CAN packet format.
+        if (len >= 4) {
+            uint16_t target_id = (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
+            uint16_t plen = (uint16_t)(data[2] | ((uint16_t)data[3] << 8));
+            if ((uint16_t)(len - 4) >= plen) {
+                (void)injection_channel_submit_payload(target_id, &data[4], plen);
+            }
+        }
+        return true;
+
     default:
         printf("Control Data: Unexpected request 0x%02x with %d bytes\n", request->bRequest, len);
         return false;
@@ -516,14 +623,14 @@ void tud_vendor_rx_cb(uint8_t itf, uint8_t const *buffer, uint16_t bufsize)
     (void)itf;
     if (bufsize > 0)
     {
-        handle_vendor_out_payload(buffer, bufsize);
+        handle_can_send_chunk(buffer, bufsize);
     }
     // Drain any additional data queued by USB core
     while (tud_vendor_available()) {
         uint8_t tmp[256];
         uint32_t n = tud_vendor_read(tmp, sizeof(tmp));
         if (n == 0) break;
-        handle_vendor_out_payload(tmp, (uint16_t)n);
+        handle_can_send_chunk(tmp, (uint16_t)n);
     }
     last_usb_activity = get_absolute_time();
 }
