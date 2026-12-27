@@ -8,7 +8,7 @@
 // Major: breaking change (a CMD with a different major is rejected).
 // Minor: backwards-compatible additions.
 #define CTRL_PROTO_MAJOR 1
-#define CTRL_PROTO_MINOR 3
+#define CTRL_PROTO_MINOR 4  // 4: SUBSCRIBE entries with a stride (SUB_STRIDE_FLAG)
 #define CTRL_PROTO_VERSION ((CTRL_PROTO_MAJOR << 4) | CTRL_PROTO_MINOR)
 
 // --- Extended (29-bit) control block ---
@@ -66,6 +66,12 @@
 #define SUB_MODE_ALL          1
 #define SUB_MODE_LIST_REPLACE 2
 #define SUB_MODE_LIST_APPEND  3
+
+// SUBSCRIBE entry {u16 id, u8 cycle_mask, u8 cycle_base}: with this bit in cycle_mask the entry forwards every Nth
+// received occurrence of the frame instead, N = cycle_base (1-255), whatever the cycle. An N that doesn't divide the
+// frame's occurrences in 64 cycles (e.g. 17) walks through all of its cycles in turn. The count starts at the entry's
+// place in the list (mod N), so entries with the same N take turns instead of firing together. (Protocol minor 4.)
+#define SUB_STRIDE_FLAG       0x80
 
 // Heartbeat byte 5 flags
 #define HB_FLAG_MITM            (1u << 0)

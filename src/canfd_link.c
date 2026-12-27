@@ -66,6 +66,8 @@ typedef struct {
     uint16_t id;
     uint8_t mask;
     uint8_t base;
+    uint8_t stride;   // 0: a cycle pattern (mask/base); N: every Nth received occurrence (SUB_STRIDE_FLAG)
+    uint8_t count;    // occurrences since the last one forwarded, for a stride
 } subscription_t;
 
 static uint8_t forward_mode;
@@ -219,16 +221,36 @@ static void send_heartbeat(void)
 // ---------------------------------------------------------------------------
 // Forwarding
 // ---------------------------------------------------------------------------
+// Cycle patterns only: for the injected copies, which aren't occurrences of the received frame
 static bool subscribed(uint16_t frame_id, uint8_t cycle)
 {
     if (forward_mode == SUB_MODE_ALL) return true;
     if (forward_mode == SUB_MODE_NONE) return false;
     for (uint8_t i = 0; i < sub_count; i++) {
-        if (subs[i].id == frame_id && (cycle & subs[i].mask) == subs[i].base) {
+        if (subs[i].stride == 0 && subs[i].id == frame_id && (cycle & subs[i].mask) == subs[i].base) {
             return true;
         }
     }
     return false;
+}
+
+// A received frame: cycle patterns, and counts it for the stride entries. Called once per received frame.
+static bool subscribed_occurrence(uint16_t frame_id, uint8_t cycle)
+{
+    if (forward_mode == SUB_MODE_ALL) return true;
+    if (forward_mode == SUB_MODE_NONE) return false;
+    bool hit = false;
+    for (uint8_t i = 0; i < sub_count; i++) {
+        subscription_t *s = &subs[i];
+        if (s->id != frame_id) continue;
+        if (s->stride == 0) {
+            hit |= (cycle & s->mask) == s->base;
+        } else if (++s->count >= s->stride) {
+            s->count = 0;
+            hit = true;
+        }
+    }
+    return hit;
 }
 
 static void forward(uint8_t src_code, uint16_t frame_id, uint8_t cycle, const uint8_t *payload, uint16_t len)
@@ -273,7 +295,7 @@ void canfd_link_forward_frame(uint8_t raw_source, uint16_t frame_id, uint8_t cyc
 {
     box_note_fr_activity((raw_source & FROM_FR2) != 0, (raw_source & FROM_FR1) != 0);
 
-    if (!forwarding_allowed() || !subscribed(frame_id, cycle_count)) {
+    if (!forwarding_allowed() || !subscribed_occurrence(frame_id, cycle_count)) {
         return;
     }
     uint8_t src;
@@ -503,9 +525,16 @@ static uint8_t cmd_subscribe(const uint8_t *a, uint8_t n)
         if ((uint16_t)sub_count + count > MAX_SUBSCRIPTIONS) return ST_NO_SPACE;
         for (uint8_t i = 0; i < count; i++) {
             const uint8_t *e = a + 2 + i * 4;
-            subs[sub_count].id = (uint16_t)(e[0] | (e[1] << 8));
-            subs[sub_count].mask = e[2] & 0x3F;
-            subs[sub_count].base = e[3] & 0x3F;
+            if ((e[2] & SUB_STRIDE_FLAG) && e[3] == 0) return ST_BAD_ARG;
+        }
+        for (uint8_t i = 0; i < count; i++) {
+            const uint8_t *e = a + 2 + i * 4;
+            subscription_t *s = &subs[sub_count];
+            s->id = (uint16_t)(e[0] | (e[1] << 8));
+            s->stride = (e[2] & SUB_STRIDE_FLAG) ? e[3] : 0;
+            s->mask = s->stride ? 0 : (e[2] & 0x3F);
+            s->base = s->stride ? 0 : (e[3] & 0x3F);
+            s->count = s->stride ? (uint8_t)(sub_count % s->stride) : 0;  // staggered, so strides don't all fire at once
             sub_count++;
         }
         forward_mode = SUB_MODE_LIST_REPLACE;   // "list" mode

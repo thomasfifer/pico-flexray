@@ -498,6 +498,101 @@ static void test_subscribe_same_frame_two_phases(void)
     CHECK_EQ(sub_count, 14);
 }
 
+// --- SUBSCRIBE with a stride: every Nth occurrence of a frame, whatever its cycle ---
+
+static int forwarded_cycles(uint16_t id, int rounds, uint8_t cycle_step, bool seen[64])
+{
+    int n = 0;
+    for (int r = 0; r < rounds; r++) {
+        for (int c = 0; c < 64; c += cycle_step) {
+            if (subscribed_occurrence(id, (uint8_t)c)) {
+                n++;
+                if (seen) seen[c] = true;
+            }
+        }
+    }
+    return n;
+}
+
+static void test_subscribe_stride(void)
+{
+    reset_all();
+    uint8_t r[64], rl;
+    // every 17th occurrence of a frame in every cycle: walks through all 64 cycles, once per 17 rounds
+    uint8_t a[2 + 4] = {SUB_MODE_LIST_REPLACE, 1, TARGET, 0, SUB_STRIDE_FLAG, 17};
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, a, sizeof(a), r, &rl), ST_OK);
+    bool seen[64] = {false};
+    CHECK_EQ(forwarded_cycles(TARGET, 17, 1, seen), 64);
+    int all = 1;
+    for (int c = 0; c < 64; c++) all &= seen[c];
+    CHECK_EQ(all, 1);
+    // a frame in every 2nd cycle: still all of its 32 cycles
+    reset_all();
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, a, sizeof(a), r, &rl), ST_OK);
+    bool seen2[64] = {false};
+    CHECK_EQ(forwarded_cycles(TARGET, 17, 2, seen2), 32);
+    int even = 1;
+    for (int c = 0; c < 64; c += 2) even &= seen2[c];
+    CHECK_EQ(even, 1);
+    // other frames aren't counted or forwarded
+    CHECK_EQ(forwarded_cycles(TARGET + 1, 2, 1, NULL), 0);
+    // stride 1 = every occurrence
+    uint8_t one[2 + 4] = {SUB_MODE_LIST_REPLACE, 1, TARGET, 0, SUB_STRIDE_FLAG, 1};
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, one, sizeof(one), r, &rl), ST_OK);
+    CHECK_EQ(forwarded_cycles(TARGET, 1, 1, NULL), 64);
+    // stride 0 means nothing: refused
+    uint8_t zero[2 + 4] = {SUB_MODE_LIST_REPLACE, 1, TARGET, 0, SUB_STRIDE_FLAG, 0};
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, zero, sizeof(zero), r, &rl), ST_BAD_ARG);
+}
+
+static void test_subscribe_stride_with_patterns(void)
+{
+    reset_all();
+    uint8_t r[64], rl;
+    // a cycle pattern for frame 14 and a stride for 59 in one list; the pattern entries work as before
+    uint8_t a[2 + 8] = {SUB_MODE_LIST_REPLACE, 2, 14, 0, 0x03, 0, 59, 0, SUB_STRIDE_FLAG, 17};
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, a, sizeof(a), r, &rl), ST_OK);
+    int n14 = 0;
+    for (int c = 0; c < 64; c++) n14 += subscribed_occurrence(14, (uint8_t)c);
+    CHECK_EQ(n14, 16);
+    // a stride entry is for received frames: injected copies only follow patterns
+    CHECK_EQ(subscribed(59, 0), false);
+    CHECK_EQ(subscribed(14, 0), true);
+    // a new list starts the count again
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, a, sizeof(a), r, &rl), ST_OK);
+    int first = -1;
+    for (int c = 0; c < 64 && first < 0; c++) if (subscribed_occurrence(59, (uint8_t)c)) first = c;
+    CHECK_EQ(first, 15);  // the 2nd entry starts at 1, so its 16th occurrence
+}
+
+static void test_subscribe_stride_staggered(void)
+{
+    // 17 frames in every cycle, every 17th: their counts start apart, so one is forwarded per cycle, not 17 at once
+    reset_all();
+    uint8_t r[64], rl;
+    uint8_t a[2 + 14 * 4], b[2 + 3 * 4];
+    a[0] = SUB_MODE_LIST_REPLACE; a[1] = 14;
+    b[0] = SUB_MODE_LIST_APPEND; b[1] = 3;
+    for (int i = 0; i < 17; i++) {
+        uint8_t *e = i < 14 ? a + 2 + i * 4 : b + 2 + (i - 14) * 4;
+        e[0] = (uint8_t)(100 + i); e[1] = 0; e[2] = SUB_STRIDE_FLAG; e[3] = 17;
+    }
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, a, sizeof(a), r, &rl), ST_OK);
+    CHECK_EQ(cmd(CMD_SUBSCRIBE, b, sizeof(b), r, &rl), ST_OK);
+    int worst = 0;
+    for (int c = 0; c < 64 * 17; c++) {
+        int n = 0;
+        for (int i = 0; i < 17; i++) n += subscribed_occurrence((uint16_t)(100 + i), (uint8_t)(c & 63));
+        if (n > worst) worst = n;
+    }
+    CHECK_EQ(worst, 1);
+}
+
+static void test_protocol_minor_says_stride(void)
+{
+    CHECK_EQ(CTRL_PROTO_MINOR >= 4, 1);
+}
+
 int main(void)
 {
     setup_forwarder_with_injector(&fake_pio, 0, 1, 2, 3);
@@ -513,6 +608,10 @@ int main(void)
         {"unconfigure", test_unconfigure},
         {"wire: v2 compat + v3 + status page 4", test_wire_v2_v3},
         {"subscribe: same frame, two phases", test_subscribe_same_frame_two_phases},
+        {"subscribe: stride walks through every cycle", test_subscribe_stride},
+        {"subscribe: stride with patterns", test_subscribe_stride_with_patterns},
+        {"subscribe: strides start staggered", test_subscribe_stride_staggered},
+        {"protocol minor 4: stride", test_protocol_minor_says_stride},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         int before = failures;

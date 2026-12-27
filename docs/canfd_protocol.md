@@ -50,7 +50,7 @@ config. The layout is frozen; the rate is not part of the frozen contract.
 
 | Byte | Meaning |
 |---|---|
-| 0 | control protocol version: `major << 4 \| minor` (currently `0x13`; minor 3 = schema v3 channels, STATUS pages 3–4) |
+| 0 | control protocol version: `major << 4 \| minor` (currently `0x14`; minor 3 = schema v3 channels, STATUS pages 3–4; minor 4 = SUBSCRIBE strides) |
 | 1–3 | firmware version major, minor, patch |
 | 4 | hardware ID (`0x01` = Polestar harness box v1) |
 | 5 | flags: b0 relay in MITM · b1 injector enabled · b2 FlexRay activity seen on vehicle-side receiver (FR2) · b3 activity on ECU-side receiver (FR1) · b4 running an unconfirmed (TBYB) image · b5 **bypass latched, waiting for `ENTER_MITM`** · b6 forwarding mode is ALL · b7 comma considered alive |
@@ -177,7 +177,7 @@ UNKNOWN_CMD · 4 BAD_ARG · 5 REFUSED · 6 BUSY · 7 NO_SPACE.
 | 0x02 | INJECTOR_ENABLE | `[0/1]` | Enabling is REFUSED unless in MITM with a fresh HOST_HEARTBEAT |
 | 0x03 | CHANNEL_CONFIGURE | `[schema_ver][field_len][fields]` | `u16 target_id, u16 trigger_id, u8 source_mask (0x08 = FR1, 0x04 = FR2), u8 direction (0 = inject toward FR1/ECU, 1 = toward FR2/vehicle), u8 cycle_mask, u8 cycle_base, u8 gate_enabled, u8 gate_byte_offset, u8 gate_mask, u8 gate_expect, u16 payload_id`. trigger_id is the frame in the slot before target_id, in the same cycle; no frame may arrive from source_mask's side between them. Extra trailing bytes are ignored. Only source FR1 with direction 1, or source FR2 with direction 0, is valid (the injected frame replaces the relay toward the other side); that, trigger_id == target_id, or a cycle_base outside cycle_mask is BAD_ARG. NO_SPACE if all 4 channels are in use. **Reply** (OK / BAD_ARG / NO_SPACE): `[channel index or 0xFF][reason]` |
 | 0x04 | CHANNEL_UNCONFIGURE | `u16 id` | Removes the channel whose payload_id == id; if there is none, every channel whose target_id == id (for v2 channels both are the target_id, as before). `reply[0]` = channels removed |
-| 0x05 | SUBSCRIBE | `[mode][count][count × {u16 frame_id, u8 cycle_mask, u8 cycle_base}]` | Modes: 0 none · 1 all · 2 replace list · 3 append to list. Up to 14 entries per message, 64 in total |
+| 0x05 | SUBSCRIBE | `[mode][count][count × {u16 frame_id, u8 cycle_mask, u8 cycle_base}]` | Modes: 0 none · 1 all · 2 replace list · 3 append to list. Up to 14 entries per message, 64 in total. Since protocol minor 4, `cycle_mask` bit 7 (`SUB_STRIDE_FLAG`) makes an entry forward every Nth received occurrence of the frame, N = `cycle_base` (1–255), whatever the cycle: an N that doesn't divide the frame's occurrences in 64 cycles (e.g. 17) walks through all of its cycles in turn, at a steady rate |
 | 0x06 | ENTER_MITM | — | Runs the self-check, then splits the bus. REFUSED with `reply[0]` = failed self-check bits (b0 TCAN, b1 FR1 ERRN, b2 FR2 ERRN, b3 core1, b4 forwarder). BUSY during OTA or while the image is unconfirmed. Clears the inventory when it succeeds |
 | 0x07 | ENTER_BYPASS | — | Latched bypass; also disables the injector and clears the inventory |
 | 0x08 | SET_DATA_RATE | `[code]` (0 = 2M, 1 = 5M) | See below |
