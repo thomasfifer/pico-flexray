@@ -15,6 +15,7 @@
 #include "flexray_bss_streamer.h"
 #include "flexray_forwarder_with_injector.h"
 #include "flexray_frame.h"
+#include "rx_parse.h"
 
 // ===================== FR1/FR2 (primary) stream state =====================
 uint dma_data_from_fr1_chan;
@@ -31,6 +32,9 @@ volatile uint8_t fr2_ring_buffer[FR2_RING_SIZE_BYTES] __attribute__((aligned(FR2
 
 static volatile uint32_t fr1_prev_write_idx = 0;
 static volatile uint32_t fr2_prev_write_idx = 0;
+// Where each side's next frame starts, found by frame length (rx_frame_end_header), not by when the interrupt ran
+static uint32_t fr1_frame_start = 0;
+static uint32_t fr2_frame_start = 0;
 
 // ===================== Shared state =====================
 #define DMA_BLOCK_COUNT_BYTES  (4096u | 0x10000000) // self trigger
@@ -173,8 +177,21 @@ void __time_critical_func(streamer_irq0_handler)(void)
         uint32_t ring_mask = is_fr2 ? FR2_RING_MASK : FR1_RING_MASK;
 
         uint8_t header[5];
-        for (uint32_t i = 0; i < 5; i++) {
-            header[i] = ring_base[(start_idx + i) & ring_mask];
+        uint32_t *frame_start = is_fr2 ? &fr2_frame_start : &fr1_frame_start;
+        // Every complete frame since the last interrupt; the last is the one that just ended. Run late, this
+        // interrupt can already see the start of the next frame, which by length isn't complete yet.
+        uint8_t h[5];
+        bool found = false;
+        while (rx_frame_end_header(ring_base, ring_mask, frame_start, idx, h)) {
+            for (uint32_t i = 0; i < 5; i++) header[i] = h[i];   // no library call in this interrupt
+            found = true;
+        }
+        if (!found) {
+            // no valid frame where one should start (e.g. after a bus error): resync to this interrupt
+            for (uint32_t i = 0; i < 5; i++) {
+                header[i] = ring_base[(start_idx + i) & ring_mask];
+            }
+            *frame_start = idx;
         }
         current_frame_id = (uint16_t)(((uint16_t)(header[0] & 0x07) << 8) | header[1]);
         current_cycle_count = (uint8_t)(header[4] & 0x3F);

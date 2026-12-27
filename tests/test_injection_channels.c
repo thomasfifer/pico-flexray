@@ -11,6 +11,7 @@
 
 #include "../src/flexray_fowarder_with_injector.c"
 #include "../src/canfd_link.c"
+#include "../src/rx_parse.h"
 
 typedef struct {
     uint sm;
@@ -52,6 +53,122 @@ static uint16_t make_frame(uint8_t *out, uint16_t id, uint8_t cycle, uint8_t wor
     memcpy(out + 5, payload, (size_t)words * 2);
     fix_flexray_frame_crc(out, len);
     return len;
+}
+
+// --- splitting the receive ring into frames by their own length, not by when the frame-end interrupt ran ---
+
+typedef struct { uint16_t ids[16]; uint8_t n; } seen_t;
+static void on_frame(void *ctx, flexray_frame_t *f, const uint8_t *raw, uint16_t flen)
+{
+    (void)raw; (void)flen;
+    seen_t *s = (seen_t *)ctx;
+    if (s->n < 16) s->ids[s->n++] = f->frame_id;
+}
+
+static uint16_t three_frames(uint8_t *buf)
+{
+    uint8_t pl[64] = {1, 2, 3};
+    uint16_t n = make_frame(buf, 58, 4, 4, pl);
+    n += make_frame(buf + n, 59, 4, 16, pl);   // 40 bytes, like the Volvo's frame 59
+    n += make_frame(buf + n, 60, 4, 2, pl);
+    return n;
+}
+
+static void test_parse_split_anywhere(void)
+{
+    // however the bytes are cut into slices, every frame comes out once: a partial frame waits for the rest
+    uint8_t buf[200];
+    uint16_t total = three_frames(buf);
+    for (uint16_t cut = 1; cut < total; cut++) {
+        seen_t seen = {0};
+        uint32_t invalid = 0;
+        uint8_t work[300];
+        uint16_t used = rx_parse(buf, cut, FROM_FR1, on_frame, &seen, &invalid);
+        uint16_t keep = (uint16_t)(cut - used);
+        memcpy(work, buf + used, keep);
+        memcpy(work + keep, buf + cut, (size_t)(total - cut));
+        used = rx_parse(work, (uint16_t)(keep + total - cut), FROM_FR1, on_frame, &seen, &invalid);
+        CHECK_EQ(used, keep + total - cut);
+        CHECK_EQ(seen.n, 3);
+        CHECK_EQ(seen.ids[0] == 58 && seen.ids[1] == 59 && seen.ids[2] == 60, true);
+        CHECK_EQ(invalid, 0u);
+    }
+}
+
+static void test_parse_resyncs_after_garbage(void)
+{
+    // bytes that aren't a frame are counted once and skipped; the frames after them still come out
+    uint8_t buf[220] = {0x55, 0x01, 0xFE, 0x33};
+    uint16_t n = (uint16_t)(4 + three_frames(buf + 4));
+    seen_t seen = {0};
+    uint32_t invalid = 0;
+    CHECK_EQ(rx_parse(buf, n, FROM_FR1, on_frame, &seen, &invalid), n);
+    CHECK_EQ(seen.n, 3);
+    CHECK_EQ(invalid, 1u);
+}
+
+static void test_parse_trailing_bytes(void)
+{
+    // dynamic-segment frames end with 1-2 extra bytes in the ring (the trailing sequence): skipped, not counted
+    uint8_t pl[64] = {1, 2, 3};
+    uint8_t buf[200];
+    uint16_t n = make_frame(buf, 104, 4, 4, pl);
+    buf[n++] = 0x00;
+    buf[n++] = 0x7F;
+    n += make_frame(buf + n, 105, 4, 4, pl);
+    buf[n++] = 0x01;
+    seen_t seen = {0};
+    uint32_t invalid = 0;
+    uint16_t used = rx_parse(buf, n, FROM_FR1, on_frame, &seen, &invalid);
+    CHECK_EQ(seen.n, 2);
+    CHECK_EQ(invalid, 0u);
+    CHECK_EQ(used, n - 1);   // the last byte waits: it could be the start of a frame
+    // 3 or more aren't a trailer
+    uint8_t junk[200] = {0, 0x7F, 0x55};
+    uint16_t m = (uint16_t)(3 + make_frame(junk + 3, 105, 4, 4, pl));
+    seen.n = 0;
+    CHECK_EQ(rx_parse(junk, m, FROM_FR1, on_frame, &seen, &invalid), m);
+    CHECK_EQ(seen.n, 1);
+    CHECK_EQ(invalid, 1u);
+}
+
+static void test_frame_end_header_after_trailer(void)
+{
+    uint8_t pl[64] = {1, 2, 3};
+    uint8_t buf[256] = {0};
+    uint16_t n = make_frame(buf, 104, 4, 4, pl);
+    buf[n++] = 0x00;
+    buf[n++] = 0x7F;
+    uint16_t second = n;
+    n += make_frame(buf + n, 105, 4, 4, pl);
+    uint32_t start = 0;
+    uint8_t header[5];
+    CHECK_EQ(rx_frame_end_header(buf, 255, &start, 16, header), true);
+    CHECK_EQ(rx_frame_end_header(buf, 255, &start, n, header), true);
+    CHECK_EQ(((header[0] & 7) << 8) | header[1], 105);
+    CHECK_EQ(start, (uint32_t)(second + 16));
+}
+
+static void test_frame_end_header_by_length(void)
+{
+    // the interrupt for frame 58 ran late: the first bytes of 59 are in already. The header is still 58's, and the
+    // next frame starts where 58 ends, not where the interrupt was
+    uint8_t lin[200];   // the three frames, starting 6 bytes before the end of a 256-byte ring
+    uint16_t t = three_frames(lin);
+    uint8_t wrapped[256] = {0};
+    for (uint16_t i = 0; i < t; i++) wrapped[(250 + i) & 255] = lin[i];
+    uint32_t start = 250, len58 = 5 + 8 + 3;
+    uint8_t header[5];
+    CHECK_EQ(rx_frame_end_header(wrapped, 255, &start, (250 + len58 + 3) & 255, header), true);
+    CHECK_EQ(((header[0] & 7) << 8) | header[1], 58);
+    CHECK_EQ(start, (250 + len58) & 255);
+    // then 59 ends, on time
+    CHECK_EQ(rx_frame_end_header(wrapped, 255, &start, (250 + len58 + 40) & 255, header), true);
+    CHECK_EQ(((header[0] & 7) << 8) | header[1], 59);
+    // nothing complete and valid at start: the caller falls back
+    uint32_t bad = 0;
+    uint8_t zeros[256] = {0};
+    CHECK_EQ(rx_frame_end_header(zeros, 255, &bad, 40, header), false);
 }
 
 // Genuine frame-32 content: byte 0 = cycle, byte 1 = 0xA0/0xB0/0x00 phase tag.
@@ -502,6 +619,11 @@ int main(void)
 {
     setup_forwarder_with_injector(&fake_pio, 0, 1, 2, 3);
     struct { const char *name; void (*fn)(void); } tests[] = {
+        {"parse: frames cut anywhere", test_parse_split_anywhere},
+        {"parse: resync after garbage", test_parse_resyncs_after_garbage},
+        {"frame end: header by length", test_frame_end_header_by_length},
+        {"parse: dynamic-segment trailing bytes", test_parse_trailing_bytes},
+        {"frame end: after trailing bytes", test_frame_end_header_after_trailer},
         {"cycle set math", test_cycle_set_math},
         {"disjoint / overlapping channels", test_disjoint_and_overlapping_channels},
         {"payload_id rules", test_payload_id_rules},

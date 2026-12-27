@@ -21,6 +21,7 @@
 #include "log_stream.h"
 #include "inventory.h"
 #include "canfd_protocol.h"
+#include "rx_parse.h"
 
 // Firmware for the FlexRay harness box:
 //   core1: PIO FlexRay streamer IRQs + the live-header injection poll loop
@@ -114,13 +115,48 @@ static void core1_entry(void)
     }
 }
 
-// Drain FlexRay frame-end notifications from core1 and process the frames.
+// A valid frame from the receive ring
+typedef struct {
+    stream_stats_t *stats;
+    uint8_t source;
+    uint8_t side;   // 0 FR1, 1 FR2
+} rx_frame_ctx_t;
+
+static void handle_frame(void *ctx_in, flexray_frame_t *frame, const uint8_t *header, uint16_t expected_len)
+{
+    rx_frame_ctx_t *ctx = (rx_frame_ctx_t *)ctx_in;
+    ctx->stats->len_ok++;
+    g_flexray_rx_stats.valid_frames++;
+    // Null frame indicator (header byte 0 bit 5) clear = null frame:
+    // its payload carries no data, so don't forward it.
+    bool null_frame = ((frame->indicators >> 2) & 1u) == 0;
+    if (!null_frame) {
+        injection_channel_observe_frame(frame->source, frame->frame_id, frame->cycle_count, expected_len, header);
+    }
+    // The inventory counts null slots too. In bypass the halves are bridged, so the side is unknown.
+    inventory_record(!box_is_mitm() ? FWD_SRC_BYPASS : (ctx->source == FROM_FR1 ? FWD_SRC_ECU : FWD_SRC_VEHICLE),
+                     frame->frame_id, frame->cycle_count, frame->payload_length_words, null_frame);
+    if (null_frame) {
+        g_flexray_rx_stats.null_frames++;
+    } else {
+        canfd_link_forward_frame(ctx->source, frame->frame_id, frame->cycle_count, frame->payload,
+                                 (uint8_t)(frame->payload_length_words * 2));
+    }
+    panda_flexray_fifo_push(frame);
+}
+
+// The most bytes taken from a ring at once: what a notification brings (usually one frame) plus a frame that was
+// still arriving at the previous one
+#define RX_SLICE_MAX 1024u
+
+// Drain FlexRay frame-end notifications from core1 and process the frames. Each side's ring is read on from where the
+// last complete frame ended, and split by the frames' own lengths (rx_parse): a notification only says how far the
+// DMA had got when the frame-end interrupt ran, which can already include the start of the next frame.
 static void process_flexray(stream_stats_t *stats, uint32_t max_notifications)
 {
-    static uint16_t last_end_idx_fr1 = 0;
-    static uint16_t last_end_idx_fr2 = 0;
+    static uint16_t parse_from[2];   // FR1, FR2: where the next frame starts in the ring
     static uint32_t last_seq = 0;
-    static uint8_t temp_buffer[MAX_FRAME_BUF_SIZE_BYTES];
+    static uint8_t temp_buffer[RX_SLICE_MAX];
 
     uint32_t encoded;
     while (max_notifications-- > 0 && notify_queue_pop(&encoded)) {
@@ -131,78 +167,38 @@ static void process_flexray(stream_stats_t *stats, uint32_t max_notifications)
         if (stats->total_notif > 1 && ((info.seq - last_seq) & 0x3FFFF) != 1) stats->seq_gap++;
         last_seq = info.seq;
 
-        volatile uint8_t *ring_base;
-        uint16_t ring_mask, prev_end;
-        uint8_t source;
-        if (info.is_fr2) {
-            stats->source_fr2++;
-            ring_base = fr2_ring_buffer;
-            ring_mask = FR2_RING_MASK;
-            prev_end = last_end_idx_fr2;
-            source = FROM_FR2;
-        } else {
-            stats->source_fr1++;
-            ring_base = fr1_ring_buffer;
-            ring_mask = FR1_RING_MASK;
-            prev_end = last_end_idx_fr1;
-            source = FROM_FR1;
+        uint8_t side = info.is_fr2 ? 1 : 0;
+        volatile uint8_t *ring_base = side ? fr2_ring_buffer : fr1_ring_buffer;
+        uint16_t ring_mask = side ? FR2_RING_MASK : FR1_RING_MASK;
+        uint8_t source = side ? FROM_FR2 : FROM_FR1;
+        if (side) stats->source_fr2++;
+        else stats->source_fr1++;
+
+        uint16_t start = parse_from[side];
+        uint16_t len = (uint16_t)((info.end_idx - start) & ring_mask);
+        if (len == 0) {
+            stats->zero_len++;
+            continue;
         }
-
-        uint16_t len = (uint16_t)((info.end_idx - prev_end) & ring_mask);
-        if (info.is_fr2) last_end_idx_fr2 = info.end_idx;
-        else last_end_idx_fr1 = info.end_idx;
-
-        if (len == 0 || len > MAX_FRAME_BUF_SIZE_BYTES) {
-            if (len == 0) stats->zero_len++;
-            else stats->overflow_len++;
+        if (len > RX_SLICE_MAX) {
+            // far more than a frame or two: lost track of this side; start again from here
+            stats->overflow_len++;
+            parse_from[side] = info.end_idx;
             continue;
         }
 
-        uint16_t start = (uint16_t)((info.end_idx - len) & ring_mask);
         uint16_t first = (uint16_t)((len <= (ring_mask + 1 - start)) ? len : (ring_mask + 1 - start));
         memcpy(temp_buffer, (const void *)(ring_base + start), first);
         if (first < len) {
             memcpy(temp_buffer + first, (const void *)ring_base, (size_t)(len - first));
         }
 
-        uint16_t pos = 0;
-        while ((uint16_t)(len - pos) >= 8) {
-            uint8_t *header = temp_buffer + pos;
-            uint8_t payload_len_words = (header[2] >> 1) & 0x7F;
-            uint16_t expected_len = (uint16_t)(5 + (payload_len_words * 2) + 3);
-            if ((uint16_t)(len - pos) < expected_len) {
-                stats->len_mismatch++;
-                break;
-            }
-            stats->len_ok++;
-
-            flexray_frame_t frame;
-            if (!parse_frame_from_slice(header, expected_len, source, &frame)) {
-                g_flexray_rx_stats.parse_fail++;
-                pos = (uint16_t)(pos + 1);
-                continue;
-            }
-            if (is_valid_frame(&frame, header)) {
-                g_flexray_rx_stats.valid_frames++;
-                // Null frame indicator (header byte 0 bit 5) clear = null frame:
-                // its payload carries no data, so don't forward it.
-                bool null_frame = ((frame.indicators >> 2) & 1u) == 0;
-                if (!null_frame) {
-                    injection_channel_observe_frame(frame.source, frame.frame_id, frame.cycle_count, expected_len, header);
-                }
-                // The inventory counts null slots too. In bypass the halves are bridged, so the side is unknown.
-                inventory_record(!box_is_mitm() ? FWD_SRC_BYPASS : (source == FROM_FR1 ? FWD_SRC_ECU : FWD_SRC_VEHICLE),
-                                 frame.frame_id, frame.cycle_count, frame.payload_length_words, null_frame);
-                if (null_frame) {
-                    g_flexray_rx_stats.null_frames++;
-                } else {
-                    canfd_link_forward_frame(source, frame.frame_id, frame.cycle_count, frame.payload,
-                                             (uint8_t)(frame.payload_length_words * 2));
-                }
-                panda_flexray_fifo_push(&frame);
-            }
-            pos = (uint16_t)(pos + expected_len);
+        rx_frame_ctx_t ctx = {stats, source, side};
+        uint16_t used = rx_parse(temp_buffer, len, source, handle_frame, &ctx, &g_flexray_rx_stats.parse_fail);
+        if ((uint16_t)(len - used) > RX_TRAILER_MAX) {
+            stats->len_mismatch++;   // a frame still arriving: read on from its start next time
         }
+        parse_from[side] = (uint16_t)((start + used) & ring_mask);
     }
 }
 

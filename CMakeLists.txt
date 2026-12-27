@@ -49,6 +49,7 @@ add_executable(pico_flexray
      src/ota.c
      src/log_stream.c
      src/inventory.c
+     src/rx_parse.c
      )
 
 pico_set_program_name(pico_flexray "pico_flexray")
